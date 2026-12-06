@@ -59,7 +59,10 @@ pub struct Updater {
 impl Updater {
     /// Start checking in the background, if this copy was installed (the
     /// uninstaller sits beside it). None otherwise.
+    #[allow(unreachable_code, unused_variables)]
     pub fn start(ctx: &eframe::egui::Context) -> Option<Self> {
+        // Disabled on the owner's fork build, which installs from source: no thread, no network.
+        return None;
         if !cfg!(windows) {
             return None;
         }

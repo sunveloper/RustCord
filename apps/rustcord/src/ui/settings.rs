@@ -3576,7 +3576,7 @@ impl RustCord {
         divider(ui, t);
         subheading(ui, t, "Updates");
         let Some(updater) = &mut self.updater else {
-            note(ui, t, "This copy of RustCord wasn't installed with RustCordSetup, so it doesn't update itself. New versions are on GitHub.");
+            note(ui, t, "Updates are disabled in this build, so it doesn't update itself. New versions are on GitHub.");
             if secondary_button(ui, t, "Open Releases").clicked() {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(crate::updater::RELEASES_PAGE));
             }
@@ -3589,12 +3589,10 @@ impl RustCord {
         let status = updater.status();
         let ready = matches!(status, crate::updater::Status::Ready(_));
         let (title, desc) = update_status(&status, updater.enabled());
-        if button_row(ui, t, &title, &desc, if ready { "Restart" } else { "Check for Updates" }, ButtonKind::Secondary) && !status.busy() {
-            if ready {
-                self.install_update(ui.ctx());
-            } else {
-                updater.check_now();
-            }
+        // Check for Updates is disabled on the owner's fork build, which installs from source.
+        let clicked = ui.add_enabled_ui(ready, |ui| button_row(ui, t, &title, &desc, if ready { "Restart" } else { "Check for Updates" }, ButtonKind::Secondary)).inner;
+        if clicked && ready && !status.busy() {
+            self.install_update(ui.ctx());
         }
     }
 }
