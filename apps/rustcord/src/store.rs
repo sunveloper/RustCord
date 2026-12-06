@@ -1071,7 +1071,8 @@ impl Store {
             }
         }
         for list in threads.values_mut() {
-            list.sort_by_key(|c| std::cmp::Reverse(c.last_message_id.unwrap_or(c.id)));
+            // Creation order (snowflake id), newest first; not last activity.
+            list.sort_by_key(|c| std::cmp::Reverse(c.id));
         }
         let row = |c: &Channel| {
             let mut out = vec![ChannelRow::Channel { id: c.id, name: Self::channel_label(c), kind: c.kind, parent: c.parent_id }];
@@ -2178,8 +2179,8 @@ mod tests {
                     { "id": "14", "type": 99, "name": "from-the-future", "position": 4 },
                 ],
                 "threads": [
-                    { "id": "20", "type": 11, "name": "older", "parent_id": "11", "last_message_id": "30", "member": {} },
-                    { "id": "21", "type": 11, "name": "newer", "parent_id": "11", "last_message_id": "40", "member": {} },
+                    { "id": "20", "type": 11, "name": "older", "parent_id": "11", "last_message_id": "40", "member": {} },
+                    { "id": "21", "type": 11, "name": "newer", "parent_id": "11", "last_message_id": "30", "member": {} },
                     { "id": "22", "type": 11, "name": "archived", "parent_id": "11", "member": {}, "thread_metadata": { "archived": true } },
                     { "id": "23", "type": 11, "name": "a post", "parent_id": "12", "member": {} },
                 ],

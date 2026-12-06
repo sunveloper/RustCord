@@ -3430,13 +3430,20 @@ impl RustCord {
                             ui.add(Label::new(job).wrap());
                         });
                     // Copy button: top-right corner overlay, copies the raw code.
-                    let br = Rect::from_min_size(pos2(frame.response.rect.right() - 46.0, frame.response.rect.top() + 3.0), vec2(42.0, 18.0));
-                    let btn = ui.interact(br, ui.id().with(("copy_code", block_index)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if frame.response.hovered() || btn.hovered() {
-                        ui.painter().text(br.center(), egui::Align2::CENTER_CENTER, "Copy", FontId::proportional(12.0), if btn.hovered() { Color32::WHITE } else { Color32::GRAY });
-                    }
+                    let br = Rect::from_min_size(pos2(frame.response.rect.right() - 58.0, frame.response.rect.top() + 3.0), vec2(54.0, 18.0));
+                    let btn_id = ui.id().with(("copy_code", block_index));
+                    let btn = ui.interact(br, btn_id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                     if btn.clicked() {
                         ui.ctx().copy_text(code.clone());
+                        let now = ui.input(|i| i.time);
+                        ui.ctx().data_mut(|d| d.insert_temp(btn_id, now));
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(2100));
+                    }
+                    let copied = ui.ctx().data(|d| d.get_temp::<f64>(btn_id)).is_some_and(|at| ui.input(|i| i.time) - at < 2.0);
+                    if copied {
+                        ui.painter().text(br.center(), egui::Align2::CENTER_CENTER, "Copied", FontId::proportional(12.0), Color32::from_rgb(35, 165, 90));
+                    } else if frame.response.hovered() || btn.hovered() {
+                        ui.painter().text(br.center(), egui::Align2::CENTER_CENTER, "Copy", FontId::proportional(12.0), if btn.hovered() { Color32::WHITE } else { Color32::GRAY });
                     }
                 }
                 Block::Line { kind, inlines } => {
