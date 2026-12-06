@@ -2952,6 +2952,24 @@ impl RustCord {
         self.backend.send(Command::Account { tag: "us:acct".into(), method, path, body, mfa });
     }
 
+    /// Threads a bot added you to arrive without `member`: ask `GET /channels/{id}` once each (rate limited).
+    fn thread_member_tick(&mut self) {
+        for id in std::mem::take(&mut self.store.thread_probe_inflight) {
+            match self.api_take(&format!("thread-member:{id}")) {
+                Some(Ok(v)) => {
+                    self.store.upsert_channel(&v);
+                    log::info!("op=thread_member_probe thread={} joined={}", id.0, self.store.joined_threads.contains(&id));
+                }
+                Some(Err(e)) => log::warn!("op=thread_member_probe thread={} error={e}", id.0),
+                None => self.store.thread_probe_inflight.push(id),
+            }
+        }
+        for id in self.store.next_thread_probes(std::time::Instant::now()) {
+            self.api(&format!("thread-member:{id}"), reqwest::Method::GET, format!("/channels/{id}"), None);
+            self.store.thread_probe_inflight.push(id);
+        }
+    }
+
     /// GET `path` under `tag` unless it's loaded or loading already.
     pub fn api_get_once(&mut self, tag: &str, path: impl Into<String>) {
         if !self.api_results.contains_key(tag) && !self.api_pending.contains(tag) {
@@ -4215,6 +4233,7 @@ impl eframe::App for RustCord {
             Some(Err(e)) => self.toast(format!("Couldn't remove the restrictions: {e}"), true),
             None => {}
         }
+        self.thread_member_tick();
         self.manage_login_view(frame);
         self.manage_captcha(ctx, frame);
         self.manage_players(ctx, frame);

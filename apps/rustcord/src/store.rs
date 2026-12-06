@@ -225,6 +225,11 @@ pub struct Store {
     pub channel_mute_until: HashMap<Id, String>,
     /// Threads you are a member of (Discord lists these under their channel).
     pub joined_threads: HashSet<Id>,
+    /// Threads already asked about this session (the gateway omits `member` for threads a bot added you to).
+    pub thread_probed: HashSet<Id>,
+    /// Probes sent and not yet answered.
+    pub thread_probe_inflight: Vec<Id>,
+    thread_probe_sent: Vec<Instant>,
     /// DMs pinned to the top of the list. Discord keeps this as the FAVORITED flag
     /// (2048) of the DM's channel override in the private ("@me") notification settings.
     pub pinned_dms: HashSet<Id>,
@@ -366,6 +371,8 @@ impl Store {
         self.my_roles.clear();
         // Before the servers: their threads carry your membership (`member`).
         self.joined_threads.clear();
+        self.thread_probed.clear();
+        self.thread_probe_inflight.clear();
 
         let merged = d["merged_members"].as_array();
         if let Some(guilds) = d["guilds"].as_array() {
@@ -648,6 +655,30 @@ impl Store {
         }
         self.guild_order.retain(|g| *g != id);
         self.my_roles.remove(&id);
+    }
+
+    /// Active threads of a guild that aren't known as joined and weren't asked yet, at most 3 per 2 s.
+    /// They are marked probed; the caller sends `GET /channels/{id}` for each and feeds the answer to `upsert_channel`.
+    pub fn next_thread_probes(&mut self, now: Instant) -> Vec<Id> {
+        const MAX: usize = 3;
+        self.thread_probe_sent.retain(|t| now.duration_since(*t) < Duration::from_secs(2));
+        let budget = MAX.saturating_sub(self.thread_probe_sent.len());
+        if budget == 0 {
+            return Vec::new();
+        }
+        let ids: Vec<Id> = self
+            .channels
+            .values()
+            .filter(|c| channel_kind::is_thread(c.kind) && c.guild_id.is_some() && !c.archived())
+            .map(|c| c.id)
+            .filter(|id| !self.joined_threads.contains(id) && !self.thread_probed.contains(id))
+            .take(budget)
+            .collect();
+        for id in &ids {
+            self.thread_probed.insert(*id);
+            self.thread_probe_sent.push(now);
+        }
+        ids
     }
 
     pub fn upsert_channel(&mut self, v: &Value) {
@@ -2084,6 +2115,23 @@ mod tests {
         store.load_ready(&ready(false));
         assert!(store.joined_threads.is_empty(), "a new READY replaces the old memberships");
         assert_eq!(rows(&store, Id(500)), ["general"]);
+    }
+
+    #[test]
+    fn thread_probe_is_rate_limited_once_and_member_result_joins() {
+        let mut store = Store::default();
+        for id in 1..=5u64 {
+            store.upsert_channel(&json!({ "id": id.to_string(), "type": 11, "guild_id": "500", "parent_id": "11", "name": "t", "thread_metadata": { "archived": false } }));
+        }
+        store.upsert_channel(&json!({ "id": "9", "type": 11, "guild_id": "500", "parent_id": "11", "name": "old", "thread_metadata": { "archived": true } }));
+        let t0 = Instant::now();
+        assert_eq!(store.next_thread_probes(t0).len(), 3);
+        assert!(store.next_thread_probes(t0).is_empty(), "window full");
+        let rest = store.next_thread_probes(t0 + Duration::from_secs(3));
+        assert_eq!(rest.len(), 2, "the other two, archived one skipped");
+        assert!(store.next_thread_probes(t0 + Duration::from_secs(6)).is_empty(), "each asked once");
+        store.upsert_channel(&json!({ "id": "3", "type": 11, "guild_id": "500", "parent_id": "11", "name": "t", "member": { "user_id": "1" } }));
+        assert!(store.joined_threads.contains(&Id(3)));
     }
 
     /// Discord's crown rule: the owner has it unless a role with
