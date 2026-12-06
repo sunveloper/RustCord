@@ -1101,11 +1101,15 @@ impl RustCord {
         match c.kind {
             // Action row.
             1 => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                    for child in &c.components {
-                        self.component_ui(ui, m, child, actions);
-                    }
+                let w = ui.available_width();
+                ui.allocate_ui_with_layout(vec2(w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_max_width(w);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                        for child in &c.components {
+                            self.component_ui(ui, m, child, actions);
+                        }
+                    });
                 });
             }
             2 => {
