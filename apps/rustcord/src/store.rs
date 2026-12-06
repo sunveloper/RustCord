@@ -255,6 +255,9 @@ pub struct Store {
     /// Your own status and custom status.
     pub my_status: String,
     pub my_custom: Option<CustomStatus>,
+    /// Your own activities (see `own_activities`): Discord sends no presence
+    /// updates about yourself, only your sessions.
+    pub my_activities: Vec<Activity>,
     /// Lazy member lists by (guild, list id).
     pub member_lists: HashMap<(Id, String), MemberList>,
     /// Known server members by (guild, user).
@@ -263,10 +266,15 @@ pub struct Store {
     pub members_requested: HashSet<(Id, Id)>,
     /// Who's in which voice channel: channel → users.
     pub voice: HashMap<Id, Vec<Id>>,
+    /// Where each person is in voice, per server (`None`: DM and group calls).
+    /// Discord keeps one voice state per server, so a bot can be in several
+    /// servers' calls at once.
+    voice_at: HashMap<(Option<Id>, Id), Id>,
     /// When the shown presence was processed (`processed_at_timestamp`).
     presence_ts: HashMap<Id, u64>,
-    /// Mute / deafen / stream flags of everyone in voice, by user.
-    pub voice_flags: HashMap<Id, VoiceFlags>,
+    /// Mute / deafen / stream flags of everyone in voice, by (channel, user):
+    /// see [`Self::voice_flags_in`].
+    pub voice_flags: HashMap<(Id, Id), VoiceFlags>,
 }
 
 /// See [`Store::guild_voice_users`].
@@ -298,9 +306,14 @@ fn parse_presence(v: &Value) -> Option<(Id, Presence)> {
     if *TRACE.get_or_init(|| crate::diagnostics::dev_var("RUSTCORD_TRACE_USER").ok().and_then(|s| s.parse().ok())) == Some(id.0) {
         log::info!("presence for {id}: {v}");
     }
-    // One odd activity mustn't drop the rest.
-    let activities = v["activities"]
-        .as_array()
+    let activities = parse_activities(&v["activities"]);
+    let client_status = discord::model::ClientStatus::deserialize(&v["client_status"]).unwrap_or_default();
+    Some((id, Presence { status, activities, client_status }))
+}
+
+/// A presence's or session's activities. One odd activity mustn't drop the rest.
+fn parse_activities(v: &Value) -> Vec<Activity> {
+    v.as_array()
         .map(|a| {
             a.iter()
                 .filter_map(|x| match Activity::deserialize(x) {
@@ -312,9 +325,35 @@ fn parse_presence(v: &Value) -> Option<(Id, Presence)> {
                 })
                 .collect()
         })
-        .unwrap_or_default();
-    let client_status = discord::model::ClientStatus::deserialize(&v["client_status"]).unwrap_or_default();
-    Some((id, Presence { status, activities, client_status }))
+        .unwrap_or_default()
+}
+
+/// Your own activities from your sessions (READY's `sessions`, then each
+/// SESSIONS_REPLACE), the way Discord web's SelfPresenceStore builds them:
+/// this session's own (the games and Spotify RustCord shares; none while
+/// you're invisible), then the first other active session's (say, the
+/// desktop app you're playing on) but its custom status; one per type,
+/// application and name, ordered as Discord orders activities, and a single
+/// game.
+fn own_activities(sessions: &[Value], mine: Option<&str>, invisible: bool) -> Vec<Activity> {
+    let local = sessions.iter().find(|s| mine.is_some() && s["session_id"].as_str() == mine).filter(|_| !invisible);
+    let remote = sessions.iter().find(|s| s["active"].as_bool() == Some(true) && s["session_id"].as_str() != mine);
+    let mut all: Vec<Activity> = local.map(|s| parse_activities(&s["activities"])).unwrap_or_default();
+    all.extend(remote.map(|s| parse_activities(&s["activities"])).unwrap_or_default().into_iter().filter(|a| a.kind != 4));
+    // Custom status, competing, streaming, playing, then the rest.
+    let rank = |a: &Activity| match a.kind {
+        4 => 0,
+        5 => 1,
+        1 => 2,
+        0 => 3,
+        _ => 4,
+    };
+    all.sort_by_key(rank);
+    let mut seen = HashSet::new();
+    all.retain(|a| seen.insert((a.kind, a.application_id, a.name.clone())));
+    let mut game = false;
+    all.retain(|a| a.kind != 0 || !std::mem::replace(&mut game, true));
+    all
 }
 
 /// Accepts `{entries: [...]}` or a bare array.
@@ -437,11 +476,13 @@ impl Store {
         self.presences.clear();
         self.presence_ts.clear();
         self.voice.clear();
+        self.voice_at.clear();
         self.voice_flags.clear();
         if let Some(guilds) = d["guilds"].as_array() {
             for g in guilds {
+                let gid = Id::from_value(&g["id"]);
                 for vs in g["voice_states"].as_array().into_iter().flatten() {
-                    self.voice_state_update(vs);
+                    self.voice_state_in(gid, vs);
                 }
                 for p in g["presences"].as_array().into_iter().flatten() {
                     self.put_presence(p);
@@ -475,6 +516,8 @@ impl Store {
         if self.my_status.is_empty() {
             self.my_status = "online".into();
         }
+        let sessions = d["sessions"].as_array().map_or(&[][..], Vec::as_slice);
+        self.my_activities = own_activities(sessions, self.session_id.as_deref(), self.my_status == "invisible");
 
         if reconnect {
             for cm in self.messages.values_mut() {
@@ -561,22 +604,12 @@ impl Store {
             }
         }
         for vs in d["updated_voice_states"].as_array().into_iter().flatten() {
-            self.voice_state_update(vs);
+            self.voice_state_in(Some(guild), vs);
         }
         // Left voice in this server (they may still be in a call elsewhere).
-        let left = ids(&d["removed_voice_states"]);
-        if !left.is_empty() {
-            let channels = &self.channels;
-            self.voice.retain(|ch, list| {
-                if channels.get(ch).is_some_and(|c| c.guild_id == Some(guild)) {
-                    list.retain(|u| !left.contains(u));
-                }
-                !list.is_empty()
-            });
-            for user in left {
-                if self.voice_channel_of(user).is_none() {
-                    self.voice_flags.remove(&user);
-                }
+        for user in ids(&d["removed_voice_states"]) {
+            if let Some(channel) = self.voice_at.remove(&(Some(guild), user)) {
+                self.leave_voice_channel(channel, user);
             }
         }
     }
@@ -723,6 +756,8 @@ impl Store {
         self.read_states.remove(&id);
         self.typing.remove(&id);
         self.voice.remove(&id);
+        self.voice_at.retain(|_, ch| *ch != id);
+        self.voice_flags.retain(|(ch, _), _| *ch != id);
     }
 
     /// THREAD_LIST_SYNC: the active threads of a server (or of the channels
@@ -1191,8 +1226,51 @@ impl Store {
         self.guild_channel_ids(gid).any(|c| self.channels.get(&c).is_some_and(|c| self.is_unread_with(c, base)))
     }
 
+    /// The server's red number, counted as Discord counts it
+    /// ([`Self::countable_mentions`]).
     pub fn guild_mentions(&self, gid: Id) -> u32 {
-        self.guild_channel_ids(gid).map(|c| self.mentions(c)).sum()
+        let base = self.base_perms(gid);
+        self.guild_channel_ids(gid).filter_map(|c| self.channels.get(&c)).map(|c| self.countable_mentions(c, base)).sum()
+    }
+
+    /// Your mentions in every server and DM: the taskbar badge's number, as
+    /// Discord totals it. A channel RustCord doesn't know doesn't count.
+    pub fn badge_mentions(&self) -> u32 {
+        let mut bases: HashMap<Id, Option<u64>> = HashMap::new();
+        self.read_states
+            .iter()
+            .filter(|(_, r)| r.mentions > 0)
+            .filter_map(|(id, _)| self.channels.get(id))
+            .map(|c| {
+                let base = c.guild_id.and_then(|g| *bases.entry(g).or_insert_with(|| self.base_perms(g)));
+                self.countable_mentions(c, base)
+            })
+            .sum()
+    }
+
+    /// A channel's mentions as Discord's red numbers count them (web's
+    /// GuildReadStateStore): none from a server's resource channel, or from a
+    /// server channel you can't open (View Channel, and Connect for a voice
+    /// channel). Muting a channel or server, and "Show All Channels", leave out
+    /// only channels without mentions, so neither hides any here.
+    /// (`base`: the server-wide permissions, from `base_perms`.)
+    fn countable_mentions(&self, c: &Channel, base: Option<u64>) -> u32 {
+        const GUILD_RESOURCE_CHANNEL: u32 = 1 << 7;
+        const CONNECT: u64 = 1 << 20;
+        let n = self.mentions(c.id);
+        if n == 0 || c.flags & GUILD_RESOURCE_CHANNEL != 0 {
+            return 0;
+        }
+        if c.guild_id.is_none() {
+            return n;
+        }
+        let needed = if channel_kind::is_voice(c.kind) { permissions::VIEW_CHANNEL | CONNECT } else { permissions::VIEW_CHANNEL };
+        let allowed = base.and_then(|b| self.channel_perms_from(c, b)).is_none_or(|p| p & needed == needed);
+        if allowed {
+            n
+        } else {
+            0
+        }
     }
 
     /// Mark a channel read locally. Returns the message to ack, if it changed.
@@ -1505,40 +1583,48 @@ impl Store {
         self.voice.iter().find(|(_, users)| users.contains(&user)).map(|(c, _)| *c)
     }
 
-    /// A voice state (READY, READY_SUPPLEMENTAL or VOICE_STATE_UPDATE):
-    /// where someone is, and their mute / deafen / stream / camera flags.
+    /// A voice state (VOICE_STATE_UPDATE): where someone is, and their
+    /// mute / deafen / stream / camera flags.
     pub fn voice_state_update(&mut self, v: &Value) {
+        self.voice_state_in(Id::from_value(&v["guild_id"]), v);
+    }
+
+    /// A voice state of `guild` (READY and READY_SUPPLEMENTAL list them per
+    /// server, without the server's id; `None` for a DM or group call, or to
+    /// go by the channel's server). Like Discord's VoiceStateStore, it moves
+    /// the person within that server only: a bot can be in a call in each
+    /// server, and leaving one doesn't take it out of the others.
+    pub fn voice_state_in(&mut self, guild: Option<Id>, v: &Value) {
         let Some(user) = Id::from_value(&v["user_id"]) else { return };
         let channel = Id::from_value(&v["channel_id"]);
-        let already_there = channel.is_some_and(|c| self.voice.get(&c).is_some_and(|l| l.contains(&user)));
-        if !already_there {
-            for list in self.voice.values_mut() {
-                list.retain(|u| *u != user);
-            }
-            self.voice.retain(|_, l| !l.is_empty());
-            if let Some(ch) = channel {
-                self.voice.entry(ch).or_default().push(user);
+        let guild = guild.or_else(|| channel.and_then(|c| self.channels.get(&c)).and_then(|c| c.guild_id));
+        let before = match channel {
+            Some(ch) => self.voice_at.insert((guild, user), ch),
+            None => self.voice_at.remove(&(guild, user)),
+        };
+        if before != channel {
+            if let Some(old) = before {
+                self.leave_voice_channel(old, user);
             }
         }
-        match channel {
-            Some(_) => {
-                let flag = |k: &str| v[k].as_bool().unwrap_or(false);
-                self.voice_flags.insert(
-                    user,
-                    VoiceFlags {
-                        muted: flag("self_mute") || flag("mute"),
-                        deafened: flag("self_deaf") || flag("deaf"),
-                        server_muted: flag("mute") || flag("deaf"),
-                        server_mute: flag("mute"),
-                        server_deaf: flag("deaf"),
-                        streaming: flag("self_stream"),
-                        video: flag("self_video"),
-                    },
-                );
+        if let Some(ch) = channel {
+            let list = self.voice.entry(ch).or_default();
+            if !list.contains(&user) {
+                list.push(user);
             }
-            None => {
-                self.voice_flags.remove(&user);
-            }
+            let flag = |k: &str| v[k].as_bool().unwrap_or(false);
+            self.voice_flags.insert(
+                (ch, user),
+                VoiceFlags {
+                    muted: flag("self_mute") || flag("mute"),
+                    deafened: flag("self_deaf") || flag("deaf"),
+                    server_muted: flag("mute") || flag("deaf"),
+                    server_mute: flag("mute"),
+                    server_deaf: flag("deaf"),
+                    streaming: flag("self_stream"),
+                    video: flag("self_video"),
+                },
+            );
         }
         let member = &v["member"];
         if let Ok(m) = User::deserialize(&member["user"]) {
@@ -1550,6 +1636,23 @@ impl Store {
                 self.users.insert(m.id, m);
             }
         }
+    }
+
+    /// Takes `user` out of a voice channel's list, with their flags there.
+    fn leave_voice_channel(&mut self, channel: Id, user: Id) {
+        if let Some(list) = self.voice.get_mut(&channel) {
+            list.retain(|u| *u != user);
+            if list.is_empty() {
+                self.voice.remove(&channel);
+            }
+        }
+        self.voice_flags.remove(&(channel, user));
+    }
+
+    /// Mute / deafen / stream / camera flags of `user` in `channel` (all off
+    /// when they aren't there).
+    pub fn voice_flags_in(&self, channel: Id, user: Id) -> VoiceFlags {
+        self.voice_flags.get(&(channel, user)).copied().unwrap_or_default()
     }
 
     /// People in voice channels of `guild` RustCord has no user / member info for.
@@ -1669,7 +1772,7 @@ impl Store {
         let mut out = GuildVoiceUsers::default();
         for c in channels {
             for &u in self.voice.get(&c.id).into_iter().flatten() {
-                if self.voice_flags.get(&u).is_some_and(|f| f.streaming) {
+                if self.voice_flags_in(c.id, u).streaming {
                     out.streaming.push(u);
                 } else if c.kind == channel_kind::GUILD_STAGE_VOICE {
                     out.stage.push(u);
@@ -1691,6 +1794,15 @@ impl Store {
         if let Some(st) = all.and_then(|s| s["status"].as_str()) {
             self.my_status = st.to_string();
         }
+        self.my_activities = own_activities(list.map_or(&[][..], Vec::as_slice), self.session_id.as_deref(), self.my_status == "invisible");
+    }
+
+    /// What someone is doing; for you, `my_activities`.
+    pub fn activities_of(&self, user: Id) -> &[Activity] {
+        if Some(user) == self.me_id() {
+            return &self.my_activities;
+        }
+        self.presences.get(&user).map_or(&[][..], |p| p.activities.as_slice())
     }
 
     // ---- messages ---------------------------------------------------------
@@ -2134,6 +2246,47 @@ mod tests {
         assert!(store.joined_threads.contains(&Id(3)));
     }
 
+    /// Your own activities come from your sessions, as in Discord web (no
+    /// presence update is sent about yourself): what this session shares,
+    /// then the other active session's (its custom status aside), one game.
+    #[test]
+    fn your_own_activities_come_from_your_sessions() {
+        let mut store = Store::default();
+        let game = |id: &str, name: &str| json!({ "type": 0, "name": name, "application_id": id });
+        let custom = json!({ "type": 4, "name": "Custom Status", "state": "hi" });
+        let spotify = json!({ "type": 2, "name": "Spotify", "details": "Song" });
+        store.load_ready(&json!({
+            "user": { "id": "1", "username": "me" },
+            "session_id": "mine",
+            "sessions": [
+                { "session_id": "all", "status": "online", "activities": [game("9", "Everything")] },
+                { "session_id": "mine", "status": "online", "activities": [custom.clone(), spotify.clone()] },
+            ],
+        }));
+        let names = |store: &Store| store.activities_of(Id(1)).iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&store), ["Custom Status", "Spotify"], "not the combined \"all\" session");
+
+        // The desktop app plays a game; RustCord's own Rich Presence has one too.
+        store.sessions_replace(&json!([
+            { "session_id": "all", "status": "dnd", "activities": [] },
+            { "session_id": "mine", "status": "dnd", "activities": [custom.clone(), game("7", "Mine"), spotify.clone()] },
+            { "session_id": "phone", "status": "dnd", "activities": [] },
+            { "session_id": "desktop", "status": "dnd", "active": true, "activities": [{ "type": 4, "name": "Custom Status", "state": "other" }, game("8", "Theirs"), spotify] },
+        ]));
+        assert_eq!(names(&store), ["Custom Status", "Mine", "Spotify"], "one game, the same song once, their custom status left out");
+
+        // Invisible: only the other session's.
+        store.sessions_replace(&json!([
+            { "session_id": "all", "status": "invisible" },
+            { "session_id": "mine", "status": "invisible", "activities": [game("7", "Mine")] },
+            { "session_id": "desktop", "status": "invisible", "active": true, "activities": [game("8", "Theirs")] },
+        ]));
+        assert_eq!(names(&store), ["Theirs"]);
+        store.sessions_replace(&json!([{ "session_id": "all", "status": "online" }]));
+        assert!(store.activities_of(Id(1)).is_empty(), "the game ended");
+        assert!(store.activities_of(Id(2)).is_empty());
+    }
+
     /// Discord's crown rule: the owner has it unless a role with
     /// Administrator is displayed separately, even one nobody has.
     #[test]
@@ -2213,10 +2366,46 @@ mod tests {
         assert_eq!(store.channels[&Id(10)].last_message_id, Some(Id(9)));
         assert_eq!(store.voice[&Id(11)], [Id(4)]);
         assert_eq!(store.voice[&Id(12)], [Id(3)]);
-        assert!(store.voice_flags[&Id(4)].muted);
-        assert!(!store.voice_flags.contains_key(&Id(2)) && store.voice_flags.contains_key(&Id(3)));
+        assert!(store.voice_flags_in(Id(11), Id(4)).muted);
+        assert!(!store.voice_flags.contains_key(&(Id(11), Id(2))) && store.voice_flags.contains_key(&(Id(12), Id(3))));
         assert_eq!(store.members[&(Id(500), Id(4))].nick.as_deref(), Some("Four"));
         assert_eq!(store.users[&Id(4)].username, "four");
+    }
+
+    /// A bot can be in a call in every server at once, as Discord keeps one
+    /// voice state per server: each server's call lists it with its own
+    /// flags, and it leaving one server's call leaves the others alone.
+    #[test]
+    fn a_bot_is_in_a_call_in_each_server() {
+        let mut store = Store::default();
+        store.upsert_guild(&json!({ "id": "500", "name": "S", "channels": [{ "id": "11", "type": 2, "name": "Lofi" }] }));
+        store.upsert_guild(&json!({ "id": "600", "name": "T", "channels": [
+            { "id": "12", "type": 2, "name": "Music" },
+            { "id": "13", "type": 2, "name": "Chill" },
+        ] }));
+        // READY_SUPPLEMENTAL: per server, without the server's id.
+        store.voice_state_in(Some(Id(500)), &json!({ "user_id": "7", "channel_id": "11", "self_deaf": true }));
+        store.voice_state_in(Some(Id(600)), &json!({ "user_id": "7", "channel_id": "12", "mute": true }));
+        assert_eq!(store.voice[&Id(11)], [Id(7)]);
+        assert_eq!(store.voice[&Id(12)], [Id(7)]);
+        assert!(store.voice_flags_in(Id(11), Id(7)).deafened && !store.voice_flags_in(Id(11), Id(7)).server_mute);
+        assert!(store.voice_flags_in(Id(12), Id(7)).server_mute && !store.voice_flags_in(Id(12), Id(7)).deafened);
+
+        // Moving within a server moves it there only.
+        store.voice_state_update(&json!({ "guild_id": "600", "user_id": "7", "channel_id": "13" }));
+        assert!(!store.voice.contains_key(&Id(12)) && !store.voice_flags.contains_key(&(Id(12), Id(7))));
+        assert_eq!(store.voice[&Id(13)], [Id(7)]);
+        assert_eq!(store.voice[&Id(11)], [Id(7)]);
+
+        // Leaving one server's call.
+        store.voice_state_update(&json!({ "guild_id": "600", "user_id": "7", "channel_id": null }));
+        assert!(!store.voice.contains_key(&Id(13)));
+        assert_eq!(store.voice[&Id(11)], [Id(7)]);
+        assert!(store.voice_flags_in(Id(11), Id(7)).deafened);
+
+        // And the other one, in a passive update.
+        store.passive_update(&json!({ "guild_id": "500", "removed_voice_states": ["7"] }));
+        assert!(store.voice.is_empty() && store.voice_flags.is_empty());
     }
 
     /// A thread you never joined doesn't light up its server; one you're in does.
@@ -2355,5 +2544,45 @@ mod tests {
         // Idempotent if CHANNEL_DELETE arrives after local removal.
         store.remove_channel_by_id(Id(31));
         assert_eq!(store.dm_list(), [Id(30)]);
+    }
+
+    /// The red numbers count mentions the way Discord's do: not from a channel
+    /// you can't open (a voice channel needs Connect too), a server's resource
+    /// channel, or one RustCord doesn't know; DMs too. Muting and "Show All
+    /// Channels" hide none.
+    #[test]
+    fn badges_count_mentions_like_discord() {
+        let mut store = Store::default();
+        let (view, connect) = (permissions::VIEW_CHANNEL, 1u64 << 20);
+        store.load_ready(&json!({
+            "user": { "id": "1", "username": "me" },
+            "users": [{ "id": "2", "username": "friend" }],
+            "guilds": [{ "id": "500", "properties": { "name": "S", "owner_id": "2" }, "roles": [{ "id": "500", "name": "@everyone", "permissions": (view | connect).to_string(), "position": 0 }], "channels": [
+                { "id": "10", "type": 0, "name": "general" },
+                { "id": "11", "type": 0, "name": "staff", "permission_overwrites": [{ "id": "500", "type": 0, "allow": "0", "deny": view.to_string() }] },
+                { "id": "12", "type": 2, "name": "locked-voice", "permission_overwrites": [{ "id": "500", "type": 0, "allow": "0", "deny": connect.to_string() }] },
+                { "id": "13", "type": 2, "name": "voice" },
+                { "id": "14", "type": 0, "name": "rules", "flags": 128 },
+                { "id": "15", "type": 0, "name": "muted" },
+            ] }],
+            "merged_members": [[{ "user_id": "1", "roles": [] }]],
+            "private_channels": [{ "id": "20", "type": 1, "recipient_ids": ["2"] }],
+            "read_state": { "version": 3, "partial": false, "entries": [
+                { "id": "10", "read_state_type": 0, "last_message_id": "9", "mention_count": 1 },
+                { "id": "11", "read_state_type": 0, "last_message_id": "9", "mention_count": 3 },
+                { "id": "12", "read_state_type": 0, "last_message_id": "9", "mention_count": 4 },
+                { "id": "13", "read_state_type": 0, "last_message_id": "9", "mention_count": 1 },
+                { "id": "14", "read_state_type": 0, "last_message_id": "9", "mention_count": 6 },
+                { "id": "15", "read_state_type": 0, "last_message_id": "9", "mention_count": 2 },
+                { "id": "20", "read_state_type": 0, "last_message_id": "9", "mention_count": 2 },
+                { "id": "30", "read_state_type": 0, "last_message_id": "9", "mention_count": 5 },
+            ] },
+            "user_guild_settings": { "version": 1, "partial": false, "entries": [{
+                "guild_id": "500", "muted": true, "flags": GuildNotify::OPT_IN_CHANNELS_ON,
+                "channel_overrides": [{ "channel_id": "15", "muted": true }],
+            }] },
+        }));
+        assert_eq!(store.guild_mentions(Id(500)), 4, "general 1, voice 1, the muted channel's 2");
+        assert_eq!(store.badge_mentions(), 6, "the server's 4 and the DM's 2");
     }
 }

@@ -268,6 +268,8 @@ pub struct RustCord {
     token: Option<String>,
     /// Counts sessions: events of a replaced one are ignored (see `Command::Login`).
     session: u64,
+    /// When the login page last handed over a login (see `login_ended`).
+    login_handed_at: Option<Instant>,
     /// The login page was opened by "Add an account" (closing it goes back).
     pub adding_account: bool,
     /// The "Manage Accounts" window.
@@ -594,6 +596,7 @@ impl RustCord {
         let last_call = if demo { None } else { crate::ui::voice_notice::load(config_dir.as_deref()) };
         crate::emoji::set_skin_tone(prefs.skin_tone);
         crate::features::apply_zoom(&cc.egui_ctx, prefs.zoom);
+        crate::features::own_zoom_keys(&cc.egui_ctx);
         crate::features::apply_prefs(&prefs);
         // Kept from the last run, like Discord's MediaEngineStore.
         let (self_mute, self_deaf) = (prefs.self_mute, prefs.self_deaf);
@@ -695,6 +698,7 @@ impl RustCord {
             account: None,
             token: None,
             session: 0,
+            login_handed_at: None,
             adding_account: false,
             manage_accounts: None,
             switcher: None,
@@ -1365,6 +1369,31 @@ impl RustCord {
         }
     }
 
+    /// Discord ended the running session (its gateway or a request refused
+    /// the login): the account goes, and the login page or a toast says so.
+    fn login_ended(&mut self, what: &str) {
+        log::warn!("{what} (login {})", self.token.as_deref().map(crate::accounts::token_tag).unwrap_or_default());
+        let name = self.store.me.as_ref().map(|me| me.username.clone());
+        // A login the page handed over moments ago: logging in again and
+        // again is what Discord may count against the account (#75, #153).
+        let fresh = self.login_handed_at.take().is_some_and(|t| t.elapsed() < Duration::from_secs(120));
+        self.account_gone();
+        let text = if fresh {
+            log::warn!("login: Discord ended a login that started moments ago");
+            "Discord ended this login moments after it started. Repeated logins can get an account flagged, so don't keep retrying. See issue #153 on RustCord's GitHub.".to_string()
+        } else {
+            match name {
+                Some(n) => format!("Discord ended {n}'s session. Log in again."),
+                None => "Discord ended this session. Log in again.".to_string(),
+            }
+        };
+        if self.screen == Screen::Login {
+            self.login.notice = Some(text);
+        } else {
+            self.toast(text, true);
+        }
+    }
+
     fn reset_session(&mut self) {
         self.store = Store::default();
         self.registry.clear();
@@ -1429,22 +1458,15 @@ impl RustCord {
                     log::error!("gateway: fatal: {e}");
                     self.conn = ConnState::Failed(e)
                 }
-                GatewayEvent::AuthFailed => {
-                    log::warn!("gateway: Discord rejected the session (login {})", self.token.as_deref().map(crate::accounts::token_tag).unwrap_or_default());
-                    let name = self.store.me.as_ref().map(|me| me.username.clone());
-                    self.account_gone();
-                    let text = match name {
-                        Some(n) => format!("Discord ended {n}'s session. Log in again."),
-                        None => "Discord ended this session. Log in again.".to_string(),
-                    };
-                    if self.screen == Screen::Login {
-                        self.login.notice = Some(text);
-                    } else {
-                        self.toast(text, true);
-                    }
-                }
+                GatewayEvent::AuthFailed => self.login_ended("gateway: Discord rejected the session"),
                 GatewayEvent::Dispatch { name, data } => self.handle_dispatch(&name, data),
             },
+            Event::LoginRefused => {
+                // (The gateway is still up: it goes, without a logout call,
+                // which would only be refused too.)
+                self.backend.send(Command::Logout { done: None });
+                self.login_ended("http: Discord refused the session's login");
+            }
             Event::Messages { channel, before, result } => match result {
                 Ok(msgs) => {
                     // History has no member objects: ask the gateway for the
@@ -1956,7 +1978,7 @@ impl RustCord {
                 // you) went live or stopped.
                 let user = Id::from_value(&d["user_id"]);
                 let ours = self.voice.as_ref().filter(|v| v.connected).map(|v| v.channel);
-                let live = |app: &Self| user.and_then(|u| app.store.voice_flags.get(&u)).is_some_and(|f| f.streaming);
+                let live = |app: &Self| user.is_some_and(|u| app.store.voice_flags.iter().any(|((_, who), f)| *who == u && f.streaming));
                 let here = |app: &Self| ours.is_some_and(|c| user.is_some_and(|u| app.store.voice.get(&c).is_some_and(|l| l.contains(&u))));
                 let (was_live, was_here) = (live(self), here(self));
                 self.store.voice_state_update(&d);
@@ -1994,10 +2016,10 @@ impl RustCord {
                 // members they involve (a list per server, in the same order).
                 let members = d["merged_members"].as_array();
                 for (i, g) in d["guilds"].as_array().into_iter().flatten().enumerate() {
-                    for vs in g["voice_states"].as_array().into_iter().flatten() {
-                        self.store.voice_state_update(vs);
-                    }
                     let Some(gid) = Id::from_value(&g["id"]) else { continue };
+                    for vs in g["voice_states"].as_array().into_iter().flatten() {
+                        self.store.voice_state_in(Some(gid), vs);
+                    }
                     for m in members.and_then(|m| m.get(i)).and_then(Value::as_array).into_iter().flatten() {
                         self.store.remember_member(gid, m);
                     }
@@ -2339,7 +2361,7 @@ impl RustCord {
             if let Some(ch) = group {
                 let people: Vec<Id> = self.store.channels[&ch].recipients.iter().map(|u| u.id).collect();
                 self.store.voice.insert(ch, vec![people[0]]);
-                self.store.voice_flags.entry(people[0]).or_default().streaming = true;
+                self.store.voice_flags.entry((ch, people[0])).or_default().streaming = true;
                 self.calls.insert(ch, crate::voice_call::DmCall { ringing: vec![people[1]] });
             }
             self.current_guild = None;
@@ -2541,6 +2563,7 @@ impl RustCord {
                     "settings-billing" => SettingsTab::Billing,
                     "settings-activity" => SettingsTab::ActivityPrivacy,
                     "settings-appearance" => SettingsTab::Appearance,
+                    "settings-themes" => SettingsTab::Themes,
                     "settings-process" => SettingsTab::ProcessViewer,
                     "settings-experimental" => SettingsTab::Experimental,
                     _ => SettingsTab::Account,
@@ -3392,6 +3415,9 @@ impl RustCord {
             self.theme = self.theme.clone().high_contrast();
         }
         self.theme.apply(&self.ctx);
+        // The font it names, if any (#45).
+        let fonts = self.theme_report.as_ref().map(|r| r.fonts.clone()).unwrap_or_default();
+        crate::style::use_theme_fonts(&self.ctx, &fonts);
     }
 
     /// Your Discord settings arrived (at start, after a change of yours, or
@@ -3493,7 +3519,7 @@ impl RustCord {
         let badge = if !self.prefs.unread_badge || self.screen != Screen::Main {
             Badge::None
         } else {
-            let mentions: u32 = self.store.read_states.iter().filter(|(c, _)| !self.store.channel_muted(**c)).map(|(_, r)| r.mentions).sum();
+            let mentions = self.store.badge_mentions();
             if mentions > 0 {
                 Badge::Count(mentions)
             } else if self.store.guilds.keys().any(|g| self.store.guild_unread(*g)) {
@@ -3587,6 +3613,7 @@ impl RustCord {
         if let Some(token) = token {
             log::info!("login: got login {} from the login page", crate::accounts::token_tag(&token));
             self.retire_login_view();
+            self.login_handed_at = Some(Instant::now());
             self.login_with_token(token);
         }
     }
@@ -4159,6 +4186,10 @@ impl eframe::App for RustCord {
         {
             let web_page_open = self.login_view.is_some() || self.retired_login_view.is_some() || self.captcha.as_ref().is_some_and(|c| c.view.is_some()) || self.embed_view.is_some();
             crate::linux::pump(ctx, web_page_open);
+            // RustCord was launched again: that one replaces this one.
+            if crate::linux::quit_asked() {
+                self.quit(ctx);
+            }
         }
         self.tray_actions(ctx);
         self.close_to_tray(ctx);

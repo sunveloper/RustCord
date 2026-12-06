@@ -13,6 +13,7 @@ mod camera;
 mod golive;
 mod audio;
 mod backend;
+mod browser_locale;
 mod demo;
 mod diagnostics;
 mod emoji;
@@ -37,6 +38,7 @@ mod markdown;
 mod media_copy;
 mod store;
 mod style;
+mod system_fonts;
 mod ui;
 mod updater;
 mod video;
@@ -110,7 +112,10 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             #[cfg(target_os = "linux")]
-            linux::keep_x_errors_apart(cc);
+            {
+                linux::keep_x_errors_apart(cc);
+                linux::wake_on_quit_request(&cc.egui_ctx);
+            }
             #[cfg(target_os = "macos")]
             tray::add_edit_menu();
             Ok(Box::new(app::RustCord::new(cc, demo, backend, launch)))

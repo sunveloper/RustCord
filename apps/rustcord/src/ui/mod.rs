@@ -427,6 +427,7 @@ impl RustCord {
         self.share_picker_ui(ctx);
         self.stream_card_ui(ctx);
         self.watching_fullscreen_ui(ctx);
+        self.camera_fullscreen_ui(ctx);
         self.server_settings_ui(ctx);
         self.quest_video_ui(ctx);
         self.account_menu_ui(ctx);
@@ -504,9 +505,11 @@ impl RustCord {
     }
 
     /// The floating user panel's height (Discord's --custom-app-panels-height):
-    /// the 56 px account row inside a 1 px border, plus "Voice Connected" in a call.
+    /// the 56 px account row inside a 1 px border, plus "Voice Connected" in a
+    /// call (a line more with Rencord's CallTimer).
     pub fn user_panel_height(&self) -> f32 {
-        let voice = if self.voice.is_some() { 88.0 } else { 0.0 };
+        let timer = if self.call_timer_since().is_some() { crate::voice_call::CALL_TIMER_LINE } else { 0.0 };
+        let voice = if self.voice.is_some() { crate::voice_call::VOICE_PANEL_H + timer } else { 0.0 };
         58.0 + voice + self.spotify_panel_height()
     }
 

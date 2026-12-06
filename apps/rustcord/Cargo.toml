@@ -10,6 +10,8 @@ discord = { path = "../../crates/discord" }
 rencord = { path = "../../crates/rencord" }
 voice = { path = "../../crates/voice" }
 chrono = "0.4"
+# The PC's time zone for the client identity (already in the graph through chrono).
+iana-time-zone = "0.1"
 directories = "5"
 eframe = "0.29"
 egui_extras = { version = "0.29", features = ["image", "file", "gif", "svg", "datepicker"] }
@@ -20,6 +22,9 @@ env_logger = "0.11"
 # READY snapshot cache (zlib) and memory-mapped system fonts.
 flate2 = "1"
 memmap2 = "0.9"
+# The names of installed fonts, for the font a theme asks for (already in the
+# graph through ab_glyph).
+ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
 # The saved login: Windows Credential Manager, the macOS Keychain, and on Linux
 # the desktop's keyring (Secret Service: GNOME Keyring, KWallet), which survives
 # a restart, unlike the kernel keyring alone.
