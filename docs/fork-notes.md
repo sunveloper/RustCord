@@ -1,0 +1,16 @@
+# Fork notes (sunveloper branch)
+
+Local notes for the `sunveloper` branch. Not upstream.
+
+## Components V2 action row shifts left after scroll (UNTESTED FIX)
+
+- Symptom: Components V2 bot message (container kind 17 with text kind 10 + action row kind 1 holding a select menu kind 3), Default chat mode. After scrolling up past it, the body draws left over the sidebar (clip starts x=375, body at x=144).
+- Evidence (debug log, msg 1579155852298952805): container text at x=467..1031 is normal; the kind 1 action row ui reports `max_rect` x=144..1031, y from the container top; the select box and following text inherit x=144. Rows above (`message_row`, `row_vertical`) are normal (x=375/447).
+- Suspected cause (unconfirmed): `ui.horizontal_wrapped` in `ui/embeds.rs` `component_ui` kind 1 (egui 0.29.1 main_wrap layout) lets the child ui wrap back to the left of a wider rect when its content (select box 400 px) exceeds the column.
+- Attempted fix: only in worktree `RustCord-wt/dbg-layout` (uncommitted, branch `dbg/layout`): kind 1 wrapped in `allocate_ui_with_layout(vec2(w, 0.0), Layout::top_down(Align::Min), ..)` with `set_max_width(w)`.
+- Status: NOT verified. The affected thread was deleted by the owner, so the repro is gone. Not committed to `sunveloper`. Verify by scrolling past a V2 message with a select menu inside a container, then check `dbg_component_ui_k1` left == container left.
+
+## Thread order in sidebar
+
+- `store.rs` `channel_rows`: joined threads sorted by id (creation) newest first, matches Discord.
+- A debug build made from `aa6b4ab` (before commit `49e4bd8`) has the old last-activity order. Do not judge ordering from `dbg-layout` builds.
