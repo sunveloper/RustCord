@@ -3387,7 +3387,7 @@ impl RustCord {
                     // Discord: 6 px above the box (one is the row gap), 18 px
                     // lines, nothing below.
                     ui.add_space(5.0);
-                    Frame::none()
+                    let frame = Frame::none()
                         .fill(code_fill())
                         .stroke(Stroke::new(1.0_f32, crate::style::overlay(0.2)))
                         .rounding(4.0)
@@ -3429,6 +3429,15 @@ impl RustCord {
                             push(&mut job, &code[at..], s.code);
                             ui.add(Label::new(job).wrap());
                         });
+                    // Copy button: top-right corner overlay, copies the raw code.
+                    let br = Rect::from_min_size(pos2(frame.response.rect.right() - 46.0, frame.response.rect.top() + 3.0), vec2(42.0, 18.0));
+                    let btn = ui.interact(br, ui.id().with(("copy_code", block_index)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if frame.response.hovered() || btn.hovered() {
+                        ui.painter().text(br.center(), egui::Align2::CENTER_CENTER, "Copy", FontId::proportional(12.0), if btn.hovered() { Color32::WHITE } else { Color32::GRAY });
+                    }
+                    if btn.clicked() {
+                        ui.ctx().copy_text(code.clone());
+                    }
                 }
                 Block::Line { kind, inlines } => {
                     if inlines.is_empty() {
@@ -3638,7 +3647,11 @@ impl RustCord {
                                 let galley = ui.fonts(|f| f.layout_no_wrap(rest[..cut].trim_end().to_string(), mono.clone(), c));
                                 // (Discord's chip makes a small-text line 1 px taller.)
                                 let chip_h = lh.map_or(galley.size().y + 2.0, |h| h + 1.0);
-                                let (r, _) = ui.allocate_exact_size(vec2(galley.size().x + 6.0, chip_h), Sense::hover());
+                                let (r, chip) = ui.allocate_exact_size(vec2(galley.size().x + 6.0, chip_h), Sense::click());
+                                let chip = chip.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Click to copy");
+                                if chip.clicked() {
+                                    ui.ctx().copy_text(rest[..cut].trim_end().to_string());
+                                }
                                 let r = Rect::from_center_size(r.center(), vec2(r.width(), galley.size().y + 2.0));
                                 ui.painter().rect(r, 4.0, code_fill(), Stroke::new(1.0_f32, crate::style::overlay(0.2)));
                                 ui.painter().galley(pos2(r.left() + 3.0, r.center().y - galley.size().y / 2.0), galley, c);
