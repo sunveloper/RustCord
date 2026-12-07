@@ -30,6 +30,14 @@ Local notes for the `sunveloper` branch. Not upstream.
 - Works without joined state (`member` null).
 - NOT manually verified in the app.
 
+## Device names in the voice menu
+
+- Fork-only tweak; a merge from upstream may conflict on these lines.
+- `ui/voice_menu.rs`: `device_subtitle` returns `Default – <name>` (new `default_subtitle`, unit test `default_subtitle_tests`) instead of the literal `Default` when no device is pinned; name from `voice_ui.devices.default_input/default_output`, falls back to `Default` while the list is unloaded.
+- Input/output submenu radio list uses `c.label` for every row (`System Default – <name>` from `VoiceUi::device_choices`). `radio_row` clips the text at the radio and shows the full label on hover.
+- Settings -> Voice already showed names (`VoiceUi::device_label`), unchanged.
+- NOT verified in the app.
+
 ## Spellcheck default off
 
 - Fork-only; upstream default is `true`, so a merge from main may conflict on that line.

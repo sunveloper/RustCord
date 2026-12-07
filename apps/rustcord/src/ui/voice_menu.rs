@@ -131,6 +131,25 @@ fn row_bg(ui: &Ui, t: &Theme, row: Rect, hovered: bool) -> Color32 {
     }
 }
 
+/// Second line for the default device: "Default – <name>" when the name is known.
+fn default_subtitle(name: Option<&str>) -> String {
+    match name {
+        Some(n) => format!("Default – {n}"),
+        None => "Default".into(),
+    }
+}
+
+#[cfg(test)]
+mod default_subtitle_tests {
+    use super::default_subtitle;
+
+    #[test]
+    fn shows_name_when_known() {
+        assert_eq!(default_subtitle(Some("Mic")), "Default – Mic");
+        assert_eq!(default_subtitle(None), "Default");
+    }
+}
+
 /// "Input Device / Default ›": a two-line row that opens a submenu.
 fn sub_row(ui: &mut Ui, t: &Theme, label: &str, sub: &str, open: bool) -> egui::Response {
     let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
@@ -315,7 +334,8 @@ impl RustCord {
     fn device_subtitle(&self, input: bool) -> String {
         let id = if input { &self.voice_ui.prefs.input_device } else { &self.voice_ui.prefs.output_device };
         if id.is_none() {
-            "Default".into()
+            let d = self.voice_ui.devices.as_ref().and_then(|d| if input { d.default_input.as_deref() } else { d.default_output.as_deref() });
+            default_subtitle(d)
         } else {
             self.voice_ui.device_label(input)
         }
@@ -643,7 +663,7 @@ impl RustCord {
                     match &choices {
                         Some(list) => {
                             for c in list {
-                                let label = if c.id.is_none() { "Default" } else { c.label.as_str() };
+                                let label = c.label.as_str();
                                 if radio_row(ui, &t, label, c.selected).clicked() {
                                     acts.push(Act::PickDevice { input: which == Sub::InputDevice, id: c.id.clone(), name: c.name.clone() });
                                 }
