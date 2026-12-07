@@ -57,3 +57,11 @@ Local notes for the `sunveloper` branch. Not upstream.
 - Privacy: plain text on disk in the account folder. Logs (`op=drafts_*`) carry counts/ids only.
 - Known limits: a >8 MiB pasted image restores as `Disk` of our copy; it is swept at the next start after sending. Reply/edit state not kept. Legacy single-login adoption also copies `drafts.json` (`accounts.rs`).
 - Upstream merge risk: `app.rs` (`draft_sync` field, `tick_drafts`, `save_drafts` calls in `on_exit`/`leave_account`), `main.rs` (`mod drafts`), `accounts.rs` file list.
+
+## Full-width cards
+
+- Fork-only. Settings -> Appearance -> Messages -> "Full-width cards"; prefs key `wide_cards` (`LocalPrefs`, default true; old prefs.json without the key follows the default). Off = upstream caps. NOT verified in the app.
+- Helper `card_cap(wide, cap)` in `ui/embeds.rs` (tests: `cargo test -p rustcord card_cap`; prefs: `cargo test -p rustcord wide_cards`).
+- Follow the switch: classic embed `max_w` default (GRID_W+5) and rich-gallery 520; Components V2 container (600), section (560), media gallery (520; grid height capped 420 in wide mode), separator line (560), select menu (400, fills container).
+- Not changed: embed card widened to big media (media width + 32), single image `fit` limits (images never upscale), `max_media` 400x300, attachments in chat.rs (550), action-row `allocate_ui_with_layout`.
+- Upstream merge risk: `embeds.rs` width lines (`card_cap` call sites), `features.rs` `LocalPrefs`, `settings.rs` Messages section.

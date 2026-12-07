@@ -434,6 +434,8 @@ pub struct LocalPrefs {
     pub sync_theme: bool,
     /// A send button in the message box.
     pub send_button: bool,
+    /// Embeds and Components V2 cards fill the chat width.
+    pub wide_cards: bool,
     pub streamer_mode: bool,
     pub streamer_hide_personal: bool,
     pub streamer_hide_invites: bool,
@@ -552,6 +554,7 @@ impl Default for LocalPrefs {
             theme_dark: String::new(),
             sync_theme: true,
             send_button: false,
+            wide_cards: true,
             streamer_mode: false,
             streamer_hide_personal: true,
             streamer_hide_invites: true,
@@ -1669,6 +1672,13 @@ mod tests {
         let back = super::load_prefs(Some(&dir));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(back.self_mute && back.self_deaf);
+    }
+
+    #[test]
+    fn wide_cards_defaults_true_and_follows_missing_key() {
+        assert!(super::LocalPrefs::default().wide_cards);
+        let old: super::LocalPrefs = serde_json::from_str("{}").unwrap();
+        assert!(old.wide_cards);
     }
 
     #[test]

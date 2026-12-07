@@ -2467,6 +2467,10 @@ impl RustCord {
             self.prefs.compact_avatars = v;
             self.save_prefs();
         }
+        if let Some(v) = toggle_row(ui, t, "Full-width cards", "Let embeds and Components V2 cards fill the chat width instead of stopping at about 520-600 px.", self.prefs.wide_cards) {
+            self.prefs.wide_cards = v;
+            self.save_prefs();
+        }
         if self.proto_ready() {
             let shown = self.store.favorites.guild_visible != Some(false);
             if let Some(v) = toggle_row(ui, t, "Show Favourites server", "Your Favourites stay saved, even if you toggle this off.", shown) {

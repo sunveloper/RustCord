@@ -20,6 +20,11 @@ use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Frame,
 
 /// Discord's `.gridContainer` limit; the card adds its 4 + 1 px borders.
 const GRID_W: f32 = 516.0;
+
+/// A card width cap, lifted by the "Full-width cards" pref.
+fn card_cap(wide: bool, cap: f32) -> f32 {
+    if wide { f32::INFINITY } else { cap }
+}
 const BRAND: Color32 = Color32::from_rgb(0x58, 0x65, 0xf2);
 const BRAND_HOVER: Color32 = Color32::from_rgb(0x47, 0x52, 0xc4);
 /// `revealed` keys for spoilered embeds: this + the embed's index.
@@ -712,14 +717,15 @@ impl RustCord {
         // rich embed's picture).
         let thumb = parts.thumbnail.filter(|_| !has_media || matches!(parts.kind, "rich" | "audio") && parts.video.is_none());
         // Card width: as wide as its media when that is big enough.
-        let mut max_w = GRID_W + 5.0;
+        let wide = self.prefs.wide_cards;
+        let mut max_w = card_cap(wide, GRID_W + 5.0);
         if let Some(o) = parts.image.or(parts.video) {
             let (dw, dh) = dims(o, (400.0, 300.0));
             let (w, _) = fit(dw, dh, max_mw, max_mh);
             if parts.kind == "video" || w >= 300.0 {
                 max_w = w.max(if parts.video.is_some() { 150.0 } else { 0.0 }) + 32.0;
             } else if parts.kind == "rich" && gallery {
-                max_w = 520.0;
+                max_w = card_cap(wide, 520.0);
             }
         }
         let width = ui.available_width().min(max_w);
@@ -1121,7 +1127,7 @@ impl RustCord {
             // Section: text on the left, a thumbnail / button on the right.
             9 => {
                 ui.add_space(4.0);
-                let w = ui.available_width().min(560.0);
+                let w = ui.available_width().min(card_cap(self.prefs.wide_cards, 560.0));
                 ui.horizontal_top(|ui| {
                     let side = match c.accessory.as_deref().map(|a| a.kind) {
                         Some(11) => 85.0 + 16.0,
@@ -1158,7 +1164,7 @@ impl RustCord {
             }
             12 => {
                 ui.add_space(4.0);
-                let w = ui.available_width().min(520.0);
+                let w = ui.available_width().min(card_cap(self.prefs.wide_cards, 520.0));
                 let items: Vec<EmbedMedia> = c
                     .items
                     .iter()
@@ -1177,7 +1183,8 @@ impl RustCord {
                     }
                 } else {
                     let refs: Vec<&EmbedMedia> = items.iter().collect();
-                    self.gallery(ui, &refs[..refs.len().min(4)], w, (w * 0.6).round(), actions);
+                    let gh = (w * 0.6).round();
+                    self.gallery(ui, &refs[..refs.len().min(4)], w, if self.prefs.wide_cards { gh.min(420.0) } else { gh }, actions);
                 }
             }
             13 => {
@@ -1196,7 +1203,7 @@ impl RustCord {
                 let gap = if c.spacing == Some(2) { 16.0 } else { 8.0 };
                 ui.add_space(gap);
                 if c.divider.unwrap_or(true) {
-                    let w = ui.available_width().min(560.0);
+                    let w = ui.available_width().min(card_cap(self.prefs.wide_cards, 560.0));
                     let y = ui.cursor().top();
                     ui.painter().hline(ui.cursor().left()..=ui.cursor().left() + w, y, Stroke::new(1.0_f32, t.border_subtle));
                 }
@@ -1205,7 +1212,7 @@ impl RustCord {
             // Container: a card with an optional accent bar, like an embed.
             17 => {
                 ui.add_space(4.0);
-                let w = ui.available_width().min(600.0);
+                let w = ui.available_width().min(card_cap(self.prefs.wide_cards, 600.0));
                 let frame = Frame::none()
                     .fill(t.surface_high)
                     .stroke(Stroke::new(1.0_f32, t.border_subtle))
@@ -1233,7 +1240,7 @@ impl RustCord {
     /// (above when there is no room below); choosing one sends it to the app.
     fn select_menu(&self, ui: &mut Ui, m: &Message, c: &Component, actions: &mut Vec<UiAction>) {
         let t = &self.theme;
-        let w = ui.available_width().min(400.0);
+        let w = ui.available_width().min(card_cap(self.prefs.wide_cards, 400.0));
         let custom_id = c.custom_id.clone().unwrap_or_default();
         let waiting = self.interaction_state(m.id, Some(&custom_id));
         let off = c.disabled || waiting.is_some();
@@ -1388,4 +1395,13 @@ fn component_button(ui: &mut Ui, m: &Message, c: &Component, waiting: Option<boo
         custom_id: c.custom_id.clone().unwrap_or_default(),
         values: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn card_cap_lifts_only_when_wide() {
+        assert_eq!(super::card_cap(false, 600.0), 600.0);
+        assert!(super::card_cap(true, 600.0).is_infinite());
+    }
 }
