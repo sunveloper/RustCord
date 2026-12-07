@@ -65,3 +65,15 @@ Local notes for the `sunveloper` branch. Not upstream.
 - Follow the switch: classic embed `max_w` default (GRID_W+5) and rich-gallery 520; Components V2 container (600), section (560), media gallery (520; grid height capped 420 in wide mode), separator line (560), select menu (400, fills container).
 - Not changed: embed card widened to big media (media width + 32), single image `fit` limits (images never upscale), `max_media` 400x300, attachments in chat.rs (550), action-row `allocate_ui_with_layout`.
 - Upstream merge risk: `embeds.rs` width lines (`card_cap` call sites), `features.rs` `LocalPrefs`, `settings.rs` Messages section.
+
+## Member list spinner
+- Symptom: right sidebar spins forever after 'Show Member List'. Root cause NOT confirmed (no live Discord session); only mitigated.
+- Mechanism: `members.rs member_list_ui` draws `ui.spinner()` while `store.member_lists[(guild, list_id)]` is absent. Key is filled only by GUILD_MEMBER_LIST_UPDATE (`store.rs member_list_update`, keyed by Discord's `id`), after op 37 (`backend.rs member_subscription`). If our computed `list_id_for` differs from Discord's id, the list is stored under another key and the spinner never ends.
+- Suspect (unverified): `store.rs list_id_for` uses only the channel's own `permission_overwrites`; threads/forum posts have none, so it yields "everyone" while Discord keys the list by the parent channel. Not changed (no evidence of what Discord sends for threads).
+- Mitigation (`members.rs`): timer per channel in egui temp data (`member_list_wait`). >4 s: one automatic `subscribe_members`; >8 s: text 'No member list for this channel' + Retry link (re-sends subscribe, restarts timer). Timer resets when the panel was hidden >1.5 s.
+- Diagnose from logs (never logs names), grep `op=member_list`:
+  - `state=waiting guild= channel= list_id= known_lists=` computed id vs ids already stored for the guild; a received id absent from our computed one = id mismatch.
+  - `state=subscribe ... sent=` / `subscribe_dropped reason=no_gateway` (backend.rs) = op 37 sent or dropped.
+  - `state=update guild= list_id= kind=SYNC,..` (store.rs) = Discord's list ids received. No `update` after `subscribe sent=true` = Discord sent nothing (channel without list, or subscription rejected).
+  - `state=resubscribe` / `retry_clicked` = fail-soft paths hit.
+- Not verified in the app.

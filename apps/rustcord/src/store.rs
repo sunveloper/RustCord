@@ -1469,6 +1469,7 @@ impl Store {
     pub fn member_list_update(&mut self, v: &Value) {
         let Some(gid) = Id::from_value(&v["guild_id"]) else { return };
         let Some(list_id) = v["id"].as_str() else { return };
+        log::info!("op=member_list state=update guild={gid} list_id={list_id} kind={}", v["ops"].as_array().map(|o| o.iter().filter_map(|x| x["op"].as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default());
         let mut fresh_presences = Vec::new();
         let list = self.member_lists.entry((gid, list_id.to_string())).or_default();
         if let Some(n) = v["member_count"].as_u64() {

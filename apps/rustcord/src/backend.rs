@@ -921,7 +921,10 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
             }
             Command::SubscribeMembers { guild, channel, windows } => {
                 if let Some(g) = &gateway {
-                    let _ = g.send(GatewayCommand::Send(member_subscription(guild, channel, windows)));
+                    let sent = g.send(GatewayCommand::Send(member_subscription(guild, channel, windows))).is_ok();
+                    log::info!("op=member_list state=subscribe guild={guild} channel={channel} windows={windows} sent={sent}");
+                } else {
+                    log::warn!("op=member_list state=subscribe_dropped reason=no_gateway guild={guild} channel={channel}");
                 }
             }
             Command::SubscribeGuild(guild) => {
