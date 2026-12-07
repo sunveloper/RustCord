@@ -4079,16 +4079,25 @@ impl RustCord {
                         self.compose.blurred = None;
                         ui.memory_mut(|m| m.request_focus(id));
                     }
-                    let mut out = TextEdit::multiline(&mut draft)
-                        .id(id)
-                        .frame(false)
-                        .desired_rows(1)
-                        .desired_width(w)
-                        .font(FontId::proportional(text_px()))
-                        .text_color(t.text_normal)
-                        .margin(vec2(4.0, 17.0))
-                        .layouter(&mut layouter)
-                        .show(ui);
+                    // A huge paste scrolls inside the box instead of growing it
+                    // past the window.
+                    let max_h = (ui.ctx().screen_rect().height() * 0.4).min(300.0).max(56.0);
+                    let mut out = ScrollArea::vertical()
+                        .id_salt(("composer_scroll", ch.0))
+                        .max_height(max_h)
+                        .show(ui, |ui| {
+                            TextEdit::multiline(&mut draft)
+                                .id(id)
+                                .frame(false)
+                                .desired_rows(1)
+                                .desired_width(w)
+                                .font(FontId::proportional(text_px()))
+                                .text_color(t.text_normal)
+                                .margin(vec2(4.0, 17.0))
+                                .layouter(&mut layouter)
+                                .show(ui)
+                        })
+                        .inner;
                     if let Some(range) = kept_selection.filter(|_| out.response.hovered()) {
                         out.state.cursor.set_char_range(Some(range));
                         out.state.clone().store(ui.ctx(), id);
@@ -4292,10 +4301,26 @@ impl RustCord {
             self.submit_command(ch);
         } else if send {
             let text = draft.trim().to_string();
-            // Over Discord's limit the message isn't sent and stays in the box.
-            if let Some(over) = over_limit(&text, self.store.me.as_ref().and_then(|u| u.premium_type)) {
+            let over = over_limit(&text, self.store.me.as_ref().and_then(|u| u.premium_type));
+            let scheduled = self.compose.schedule.is_some_and(|(c, _)| c == ch);
+            if let (Some((len, limit)), false) = (over, scheduled) {
+                // Over Discord's limit: the text goes as a message.txt upload.
+                let taken: Vec<String> = self.uploads.get(&ch).map(|l| l.iter().map(|u| u.name.clone()).collect()).unwrap_or_default();
+                let name = crate::drafts::next_message_name(&taken);
+                let before = taken.len();
+                self.add_upload_bytes(ch, name.clone(), text.into_bytes());
+                if self.uploads.get(&ch).map_or(0, |l| l.len()) > before {
+                    log::info!("op=long_message_to_file len={len} limit={limit} filename={name} channel={ch}");
+                    draft.clear();
+                    self.send_message(ch, String::new());
+                } else {
+                    // (add_upload toasted why: no permission or 10 files already.)
+                    log::error!("op=long_message_to_file len={len} limit={limit} filename={name} channel={ch} error=upload_refused action=text_kept_in_box");
+                }
+            } else if let Some(over) = over {
+                // Scheduled sends can't carry files here: the message stays in the box.
                 self.compose.too_long = Some(over);
-            } else if self.compose.schedule.is_some_and(|(c, _)| c == ch) {
+            } else if scheduled {
                 if !text.is_empty() {
                     draft.clear();
                     self.send_scheduled(ch, text);

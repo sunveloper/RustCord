@@ -87,3 +87,11 @@ Local notes for the `sunveloper` branch. Not upstream.
   - `state=update guild= list_id= kind=SYNC,..` (store.rs) = Discord's list ids received. No `update` after `subscribe sent=true` = Discord sent nothing (channel without list, or subscription rejected).
   - `state=resubscribe` / `retry_clicked` = fail-soft paths hit.
 - Verified by owner in the installed build (`2ff25a8`): thread member list shows names.
+
+## Long messages
+
+Composer box height is capped at min(40% of window height, 300 px) and scrolls inside (`ScrollArea::vertical` around the composer `TextEdit`, ui/chat.rs). Text over Discord's limit (`over_limit`) is no longer refused: it becomes a `message.txt` upload on that channel and is sent with empty content (other pending uploads go too). Name picked by `drafts::next_message_name` (message.txt, message_2.txt, ...; unit test `message_name_picking`). The upload is an in-memory `PendingUpload`, so the existing draft_files copy mechanism keeps it across restarts and deletes it after send/remove. Scheduled sends still show the too-long modal. If the upload is refused (no ATTACH_FILES, 10 files) the text stays in the box.
+
+Log: `op=long_message_to_file len= limit= filename= channel=` (never the text).
+
+Files: ui/chat.rs (composer + send branch), drafts.rs (name fn). Upstream merge risk: the composer TextEdit is now wrapped in a ScrollArea closure; upstream edits to that block will conflict.

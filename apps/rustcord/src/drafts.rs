@@ -138,6 +138,18 @@ pub fn orphans(listed: &[PathBuf], map: &DraftMap) -> Vec<PathBuf> {
     listed.iter().filter(|p| !used.contains(p.as_path())).cloned().collect()
 }
 
+/// `message.txt`, else the first free `message_2.txt`, `message_3.txt`, ...
+pub fn next_message_name<S: AsRef<str>>(taken: &[S]) -> String {
+    let used = |n: &str| taken.iter().any(|t| t.as_ref() == n);
+    let mut name = "message.txt".to_string();
+    let mut i = 2;
+    while used(&name) {
+        name = format!("message_{i}.txt");
+        i += 1;
+    }
+    name
+}
+
 fn unique() -> String {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
@@ -373,6 +385,15 @@ mod tests {
         let d = Path::new("/a/draft_files");
         assert!(is_ours(&d.join("1-x"), d));
         assert!(!is_ours(Path::new("/home/me/pic.png"), d));
+    }
+
+    #[test]
+    fn message_name_picking() {
+        assert_eq!(next_message_name::<&str>(&[]), "message.txt");
+        assert_eq!(next_message_name(&["a.png", "notes.txt"]), "message.txt");
+        assert_eq!(next_message_name(&["message.txt"]), "message_2.txt");
+        assert_eq!(next_message_name(&["message.txt", "message_3.txt"]), "message_2.txt");
+        assert_eq!(next_message_name(&["message.txt", "message_2.txt", "x"]), "message_3.txt");
     }
 
     #[test]
