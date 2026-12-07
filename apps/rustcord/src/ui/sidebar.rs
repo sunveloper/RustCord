@@ -1558,8 +1558,12 @@ impl RustCord {
                         continue;
                     }
                     let muted = self.store.channel_muted(*id);
-                    if thread_row(ui, t, selected, unread, muted, mentions, name, *last).clicked() {
+                    let resp = thread_row(ui, t, selected, unread, muted, mentions, name, *last);
+                    if resp.clicked() {
                         select = Some(*id);
+                    }
+                    if resp.secondary_clicked() {
+                        channel_menu = resp.interact_pointer_pos().map(|p| (*id, p));
                     }
                 }
                 ChannelRow::Channel { id, name, kind, parent } => {

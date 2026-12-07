@@ -44,6 +44,25 @@ pub enum ChannelAct {
     ChannelList(bool),
 }
 
+/// Discord's DELETE /channels/{thread} needs Manage Threads (1 << 34) or
+/// being the thread's creator.
+pub(super) fn thread_can_delete(perms: u64, owner: bool) -> bool {
+    owner || perms & (1 << 34) != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::thread_can_delete;
+
+    #[test]
+    fn thread_delete_needs_manage_threads_or_owner() {
+        assert!(!thread_can_delete(0, false));
+        assert!(!thread_can_delete(1 << 4, false));
+        assert!(thread_can_delete(1 << 34, false));
+        assert!(thread_can_delete(0, true));
+    }
+}
+
 impl RustCord {
     /// Right-click on a channel in the server's channel list.
     pub fn open_channel_menu(&mut self, channel: Id, at: Pos2) {
@@ -84,6 +103,9 @@ impl RustCord {
         if c.kind == channel_kind::GUILD_CATEGORY {
             return Some(self.category_menu_rows(c, guild));
         }
+        if channel_kind::is_thread(c.kind) {
+            return Some(self.thread_menu_rows(c));
+        }
         let voice = channel_kind::is_voice(c.kind);
         let perms = self.store.channel_perms(c).unwrap_or(0);
         let has = |p: u64| perms & p != 0;
@@ -116,6 +138,20 @@ impl RustCord {
         rows.push(Row::Sep);
         rows.push(item(Some(icon::ID), "Copy Channel ID", ChannelAct::CopyId));
         Some(rows)
+    }
+
+    /// A thread's menu (fork-only, upstream has none): Mute, Notification
+    /// Settings | Delete (with permission) | Copy Thread ID. Needs no joined state.
+    fn thread_menu_rows(&self, th: &Channel) -> Vec<Row<ChannelAct>> {
+        let perms = self.store.channel_perms(th).unwrap_or(0);
+        let mine = th.owner_id.is_some() && th.owner_id == self.store.me_id();
+        let mut rows = vec![self.mute_row(th.id, "Mute Thread", "Unmute Thread"), self.notify_row(th.id, "Use Channel Default")];
+        rows.push(Row::Sep);
+        if thread_can_delete(perms, mine) {
+            rows.push(Row::Item { glyph: None, label: "Delete Thread".into(), sub: None, act: ChannelAct::Delete, danger: true, enabled: true });
+        }
+        rows.push(item(Some(icon::ID), "Copy Thread ID", ChannelAct::CopyId));
+        rows
     }
 
     /// A category's menu, in Discord's groups: Mark As Read | Add to /
@@ -277,7 +313,8 @@ impl RustCord {
             ChannelAct::Delete => self.server_dialog = Some(crate::features::ServerDialog::DeleteChannel { channel: ch, category }),
             ChannelAct::CopyId => {
                 self.ctx.copy_text(ch.to_string());
-                self.toast(if category { "Category ID copied." } else { "Channel ID copied." }, false);
+                let what = if category { "Category" } else if channel_kind::is_thread(kind) { "Thread" } else { "Channel" };
+                self.toast(format!("{what} ID copied."), false);
             }
             ChannelAct::Collapse => self.set_category_collapsed(ch, !self.collapsed.contains(&ch)),
             ChannelAct::CollapseAll => {

@@ -14,3 +14,11 @@ Local notes for the `sunveloper` branch. Not upstream.
 
 - `store.rs` `channel_rows`: joined threads sorted by id (creation) newest first, matches Discord.
 - A debug build made from `aa6b4ab` (before commit `49e4bd8`) has the old last-activity order. Do not judge ordering from `dbg-layout` builds.
+
+## Thread right-click menu
+
+- Fork-only addition; upstream has no thread menu.
+- Items: Mute Thread / Unmute Thread, Notification Settings (default label "Use Channel Default"), Delete Thread (danger; only with MANAGE_THREADS or thread owner), Copy Thread ID. Nothing else.
+- `ui/sidebar.rs`: `ChannelRow::Thread` arm sets `channel_menu` on `secondary_clicked()`. `ui/channel_menu.rs`: `thread_menu_rows`, `thread_can_delete` (unit test). Delete reuses `ChannelAct::Delete` (dialog text says "channel", not thread).
+- Works without joined state (`member` null).
+- NOT manually verified in the app.
