@@ -1457,9 +1457,19 @@ impl Store {
 
     // ---- member list & voice ----------------------------------------------
 
+    /// Channel whose member list applies: a thread uses its parent (Discord sends no list for thread ids).
+    pub fn member_list_channel(&self, ch: Id) -> Id {
+        self.channels
+            .get(&ch)
+            .filter(|c| channel_kind::is_thread(c.kind))
+            .and_then(|c| c.parent_id)
+            .filter(|p| self.channels.contains_key(p))
+            .unwrap_or(ch)
+    }
+
     /// The member list id for a guild channel.
     pub fn list_id_for(&self, channel: Id) -> Option<(Id, String)> {
-        let c = self.channels.get(&channel)?;
+        let c = self.channels.get(&self.member_list_channel(channel))?;
         let gid = c.guild_id?;
         let everyone = self.guilds.get(&gid)?.guild.roles.iter().find(|r| r.id == gid).map(Role::permission_bits).unwrap_or(0);
         Some((gid, member_list_id(everyone, &c.permission_overwrites)))
@@ -2031,6 +2041,16 @@ impl Store {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn thread_member_list_resolves_to_parent() {
+        let mut store = Store::default();
+        let mk = |id, kind, parent| discord::model::Channel { id: Id(id), kind, parent_id: parent, guild_id: Some(Id(1)), ..Default::default() };
+        store.channels.insert(Id(10), mk(10, 0, None));
+        store.channels.insert(Id(11), mk(11, 11, Some(Id(10))));
+        assert_eq!(store.member_list_channel(Id(11)), Id(10));
+        assert_eq!(store.member_list_channel(Id(10)), Id(10));
+    }
 
     fn rows(store: &Store, gid: Id) -> Vec<String> {
         store

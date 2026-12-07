@@ -79,6 +79,8 @@ Local notes for the `sunveloper` branch. Not upstream.
 - Mechanism: `members.rs member_list_ui` draws `ui.spinner()` while `store.member_lists[(guild, list_id)]` is absent. Key is filled only by GUILD_MEMBER_LIST_UPDATE (`store.rs member_list_update`, keyed by Discord's `id`), after op 37 (`backend.rs member_subscription`). If our computed `list_id_for` differs from Discord's id, the list is stored under another key and the spinner never ends.
 - Suspect (unverified): `store.rs list_id_for` uses only the channel's own `permission_overwrites`; threads/forum posts have none, so it yields "everyone" while Discord keys the list by the parent channel. Not changed (no evidence of what Discord sends for threads).
 - Mitigation (`members.rs`): timer per channel in egui temp data (`member_list_wait`). >4 s: one automatic `subscribe_members`; >8 s: text 'No member list for this channel' + Retry link (re-sends subscribe, restarts timer). Timer resets when the panel was hidden >1.5 s.
+- Root cause (confirmed from logs): for threads/forum posts op 37 was sent with the thread id and Discord never replied with GUILD_MEMBER_LIST_UPDATE.
+- Fix: `Store::member_list_channel` maps a thread to its parent; used by `list_id_for` (parent permission_overwrites) and `subscribe_members` (parent channel id).
 - Diagnose from logs (never logs names), grep `op=member_list`:
   - `state=waiting guild= channel= list_id= known_lists=` computed id vs ids already stored for the guild; a received id absent from our computed one = id mismatch.
   - `state=subscribe ... sent=` / `subscribe_dropped reason=no_gateway` (backend.rs) = op 37 sent or dropped.
