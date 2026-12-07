@@ -22,6 +22,15 @@ Local notes for the `sunveloper` branch. Not upstream.
 - Build: PATH needs `/c/Program Files/CMake/bin`; `build-installer.cmd`; install with `RustCordSetup-<ver>.exe --silent --no-launch` (`/S` hangs). Remove `target/*/build/libopus_sys*` if CMake fails.
 - Debug builds: use a throwaway worktree, never commit its logging.
 
+## Installer build gotchas (2026-12-07)
+
+Found while building the Windows installer from the composer-scroll-height-fix worktree. Do not rewrite the Workflow build bullet above.
+
+- PATH order: `/c/mingw64/bin/cmake` (CMake 3.30.4) comes before `/c/Program Files/CMake/bin/cmake` (CMake 4.4.2). 3.30.4 has no `Visual Studio 18 2026` generator, so `libopus_sys`'s cmake build fails with `CMake Error: Could not create named generator Visual Studio 18 2026` on this PC (VS 18 BuildTools at `C:/Program Files (x86)/Microsoft Visual Studio/18/BuildTools`, MSVC 14.51). Fix: put `/c/Program Files/CMake/bin` first in PATH. `cmd.exe` started from bash does NOT inherit the bash PATH change, so `build-installer.cmd` still saw 3.30.4 until PATH was set inside the cmd command.
+- `CARGO_TARGET_DIR` does not move the installer payload. `apps/setup/build.rs` looks for `../../target/release/rustcord.exe.gz` relative to `CARGO_MANIFEST_DIR` (the worktree), and sets cfg `has_payload` only when both `.gz` files are newer than their `.exe`. A shared `CARGO_TARGET_DIR` in another worktree produces a 578 KB `rustcord-setup.exe` with no payload (a real one is ~19 MB). To reuse another worktree's target, make a directory junction (`mklink /J`) named `target` in the building worktree. A Git-bash symlink is not enough for the relative path the build script uses.
+- `cargo clean -p rustcord-setup` deletes the whole package's artifacts, including `rustcord-pack.exe` and `rustcord-uninstall.exe`, so the next pack step fails. Rebuild `--bin rustcord-uninstall --bin rustcord-pack` and rerun `rustcord-pack.exe` before building `--bin rustcord-setup`. Never clean between pack and the setup build.
+- `build-installer.cmd` calls `target\release\rustcord-pack.exe` with a relative path, so it only works when the target dir is the worktree's own `target`.
+
 ## Thread right-click menu
 
 - Fork-only addition; upstream has no thread menu.
