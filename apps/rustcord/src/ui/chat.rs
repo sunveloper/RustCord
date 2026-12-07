@@ -323,13 +323,55 @@ fn char_to_byte(s: &str, ci: usize) -> usize {
     s.char_indices().nth(ci).map_or(s.len(), |(i, _)| i)
 }
 
+fn composer_scroll(
+    ui: &mut Ui, ch: Id, id: egui::Id, draft: &mut String, w: f32, text_color: Color32, layout_color: Color32,
+) -> egui::scroll_area::ScrollAreaOutput<egui::text_edit::TextEditOutput> {
+    // A huge paste scrolls inside the box instead of growing it past the window.
+    let max_h = (ui.ctx().screen_rect().height() * 0.4).min(300.0).max(56.0);
+    // ScrollArea clamps to its parent's available size and inherits its layout.
+    // Bound a top-down child instead of resizing the centered horizontal row.
+    let mut bounds = ui.available_rect_before_wrap();
+    bounds.max.y = bounds.min.y + max_h;
+    let font = FontId::proportional(text_px());
+    let mut layouter = |ui: &Ui, text: &str, wrap: f32| {
+        let job = composer_layout(ui, text, font.clone(), layout_color, wrap);
+        ui.fonts(|f| f.layout_job(job))
+    };
+    ui.allocate_new_ui(
+        egui::UiBuilder::new().max_rect(bounds).layout(Layout::top_down(Align::Min)),
+        |ui| {
+            // Keep the parent's horizontal clip, but don't let text paint past the cap.
+            ui.set_clip_rect(ui.clip_rect().intersect(Rect::from_x_y_ranges(
+                ui.clip_rect().x_range(), bounds.y_range(),
+            )));
+            ScrollArea::vertical()
+                .id_salt(("composer_scroll", ch.0))
+                .max_height(max_h)
+                .min_scrolled_height(0.0) // The default 64 would override the 56-point cap.
+                .show(ui, |ui| {
+                    TextEdit::multiline(draft)
+                        .id(id)
+                        .frame(false)
+                        .desired_rows(1)
+                        .desired_width(w)
+                        .font(font.clone())
+                        .text_color(text_color)
+                        .margin(vec2(4.0, 17.0))
+                        .layouter(&mut layouter)
+                        .show(ui)
+                })
+        },
+    )
+    .inner
+}
+
 /// The spell checker's red wavy underlines (Chrome's look: a 1 px wave, 4 px
 /// long and 2 px tall, just under the baseline) below each misspelled word.
 fn paint_misspellings(ui: &Ui, out: &egui::text_edit::TextEditOutput, text: &str, ranges: &[std::ops::Range<usize>]) {
     if ranges.is_empty() {
         return;
     }
-    let painter = ui.painter().with_clip_rect(out.text_clip_rect.intersect(ui.clip_rect()));
+    let painter = ui.painter().with_clip_rect(out.text_clip_rect.intersect(out.response.interact_rect));
     let red = Color32::from_rgb(240, 71, 71);
     for r in ranges {
         let (a, b) = (text[..r.start].chars().count(), text[..r.end].chars().count());
@@ -372,7 +414,7 @@ fn paint_composer_emoji(ui: &Ui, out: &egui::text_edit::TextEditOutput, text: &s
             glyphs.push((row.rect.right(), row.rect));
         }
     }
-    let painter = ui.painter().with_clip_rect(out.text_clip_rect.intersect(ui.clip_rect()));
+    let painter = ui.painter().with_clip_rect(out.text_clip_rect.intersect(out.response.interact_rect));
     for (start, _, url) in spans {
         let Some(&(x, row)) = glyphs.get(start) else { continue };
         let size = COMPOSER_EMOJI - 2.0;
@@ -4063,11 +4105,7 @@ impl RustCord {
                     if self.prefs.legacy_chat_input {
                         (fx_style.anim, fx_style.color) = (0, 0);
                     }
-                    let text_color = if fx_style.active() { Color32::TRANSPARENT } else { t.text_normal };
-                    let mut layouter = |ui: &Ui, text: &str, wrap: f32| {
-                        let job = composer_layout(ui, text, FontId::proportional(text_px()), text_color, wrap);
-                        ui.fonts(|f| f.layout_job(job))
-                    };
+                    let layout_color = if fx_style.active() { Color32::TRANSPARENT } else { t.text_normal };
                     // Typing or pasting with nothing else focused goes back into
                     // the message box (even after clicking in the chat), as in
                     // Discord; focused before the box reads this frame's input.
@@ -4079,29 +4117,7 @@ impl RustCord {
                         self.compose.blurred = None;
                         ui.memory_mut(|m| m.request_focus(id));
                     }
-                    // A huge paste scrolls inside the box instead of growing it
-                    // past the window.
-                    let max_h = (ui.ctx().screen_rect().height() * 0.4).min(300.0).max(56.0);
-                    // ui.horizontal hands the row a max_rect only interact_size.y
-                    // tall and ScrollArea clamps to the available size, so lift
-                    // the cap first or the box never grows.
-                    ui.set_max_height(max_h);
-                    let mut out = ScrollArea::vertical()
-                        .id_salt(("composer_scroll", ch.0))
-                        .max_height(max_h)
-                        .show(ui, |ui| {
-                            TextEdit::multiline(&mut draft)
-                                .id(id)
-                                .frame(false)
-                                .desired_rows(1)
-                                .desired_width(w)
-                                .font(FontId::proportional(text_px()))
-                                .text_color(t.text_normal)
-                                .margin(vec2(4.0, 17.0))
-                                .layouter(&mut layouter)
-                                .show(ui)
-                        })
-                        .inner;
+                    let mut out = composer_scroll(ui, ch, id, &mut draft, w, t.text_normal, layout_color).inner;
                     if let Some(range) = kept_selection.filter(|_| out.response.hovered()) {
                         out.state.cursor.set_char_range(Some(range));
                         out.state.clone().store(ui.ctx(), id);
@@ -4134,7 +4150,7 @@ impl RustCord {
                     if let Some(fx) = &fx {
                         let skip: Vec<(usize, usize)> = composer_emoji_spans(&draft).iter().map(|(s, n, _)| (*s, *n)).collect();
                         // (The whole box, margins included: letters hop above their line.)
-                        let painter = ui.painter().with_clip_rect(out.response.rect.intersect(ui.clip_rect()));
+                        let painter = ui.painter().with_clip_rect(out.response.rect.intersect(out.response.interact_rect));
                         fx.paint(&painter, &out.galley, out.galley_pos, &skip, t.text_normal);
                         if fx.moving() {
                             ui.ctx().request_repaint();
@@ -4149,7 +4165,7 @@ impl RustCord {
                     // pictures (a plain hint showed them as boxes).
                     if draft.is_empty() {
                         let hint = if t.light { t.text_muted } else { crate::style::rgba(240, 240, 245, 102) };
-                        let clip = ui.painter().with_clip_rect(out.response.rect.intersect(ui.clip_rect()));
+                        let clip = ui.painter().with_clip_rect(out.response.rect.intersect(out.response.interact_rect));
                         // Too long for the box: cut with "…" like Discord's placeholder.
                         let room = out.response.rect.right() - out.galley_pos.x - 4.0;
                         let width = |s: &str| ui.fonts(|f| f.layout_no_wrap(s.to_string(), FontId::proportional(text_px()), hint).size().x);
@@ -5006,6 +5022,65 @@ mod tests {
         assert_eq!(over_limit(&"a".repeat(2001), Some(3)), Some((2001, 2000)));
         // Counted as JavaScript counts: 1,001 emoji are 2,002 units.
         assert_eq!(over_limit(&"😀".repeat(1001), None), Some((2002, 2000)));
+    }
+
+    #[test]
+    fn composer_scroll_height() {
+        let ctx = egui::Context::default();
+        let draw = |text: &str, screen_height, events| {
+            let mut draft = text.to_owned();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, screen_height))),
+                events,
+                ..Default::default()
+            };
+            let mut geometry = None;
+            let _ = ctx.run(input, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let row = ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.allocate_exact_size(vec2(32.0, 56.0), Sense::click());
+                        let scroll = composer_scroll(
+                            ui, Id(1), egui::Id::new("composer_height_test"), &mut draft, 220.0,
+                            Color32::WHITE, Color32::WHITE,
+                        );
+                        ui.allocate_exact_size(vec2(32.0, 56.0), Sense::click());
+                        scroll
+                    });
+                    let scroll = row.inner;
+                    let text_clip = scroll.inner.response.interact_rect;
+                    assert!(text_clip.top() >= scroll.inner_rect.top() && text_clip.bottom() <= scroll.inner_rect.bottom());
+                    geometry = Some((row.response.rect.height(), scroll.inner_rect, scroll.content_size.y, scroll.state.offset.y));
+                });
+            });
+            geometry.unwrap()
+        };
+        let tall = 900.0;
+        for text in ["", "short"] {
+            let (height, _, _, _) = draw(text, tall, vec![]);
+            assert_eq!(height, 56.0, "single-line composer row ({text:?})");
+        }
+        for text in ["one\ntwo\nthree".to_owned(), "wrapped words ".repeat(6)] {
+            let (height, _, content, _) = draw(&text, tall, vec![]);
+            assert!(height > 56.0 && height < 300.0, "multiline composer row: {height}");
+            assert!((height - content).abs() <= 1.0, "row {height} should fit content {content}");
+        }
+        let overflow = "more lines\n".repeat(80);
+        for (screen, cap) in [(900.0, 300.0), (400.0, 160.0), (120.0, 56.0)] {
+            let (height, viewport, content, _) = draw(&overflow, screen, vec![]);
+            assert_eq!(viewport.height(), cap, "viewport at screen height {screen}");
+            assert_eq!(height, cap, "capped row at screen height {screen}");
+            assert!(content > cap, "overflow must remain scrollable");
+        }
+        let (_, viewport, _, _) = draw(&overflow, tall, vec![]);
+        let (_, _, _, offset) = draw(&overflow, tall, vec![
+            egui::Event::PointerMoved(viewport.center()),
+            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -200.0), modifiers: Modifiers::NONE },
+        ]);
+        assert!(offset > 0.0, "mouse wheel should scroll overflow: {offset}");
+        let (height, _, _, offset) = draw("", tall, vec![]);
+        assert_eq!(height, 56.0, "row should shrink after deleting text");
+        assert_eq!(offset, 0.0, "no scroll offset after deleting text");
     }
 
     #[test]
