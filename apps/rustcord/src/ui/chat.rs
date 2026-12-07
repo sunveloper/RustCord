@@ -64,6 +64,8 @@ pub enum UiAction {
     OpenUrl(String),
     /// A bot button / select menu was used.
     Interact { channel: Id, msg: Id, component_type: u8, custom_id: String, values: Option<Vec<String>> },
+    /// Toggle one option of a multi-select (`base` = picks drawn now).
+    PickOption { msg: Id, custom_id: String, value: String, max: usize, base: Vec<String> },
     /// Open / close a bot's select menu.
     ToggleSelect { msg: Id, custom_id: String },
     /// "Dismiss message" on a reply only you can see.
@@ -1350,6 +1352,11 @@ impl RustCord {
             }
             UiAction::AutoMod { guild, clear_raid: false } => self.open_server_settings(guild),
             UiAction::Interact { channel, msg, component_type, custom_id, values } => self.start_interaction(channel, msg, component_type, custom_id, values),
+            UiAction::PickOption { msg, custom_id, value, max, base } => {
+                let mut picks = base;
+                super::embeds::toggle_pick(&mut picks, &value, max);
+                self.select_picks.insert((msg, custom_id), picks);
+            }
             UiAction::ToggleSelect { msg, custom_id } => {
                 let key = Some((msg, custom_id));
                 self.open_select = if self.open_select == key { None } else { key };

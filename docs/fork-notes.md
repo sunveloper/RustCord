@@ -65,3 +65,12 @@ Local notes for the `sunveloper` branch. Not upstream.
 - Follow the switch: classic embed `max_w` default (GRID_W+5) and rich-gallery 520; Components V2 container (600), section (560), media gallery (520; grid height capped 420 in wide mode), separator line (560), select menu (400, fills container).
 - Not changed: embed card widened to big media (media width + 32), single image `fit` limits (images never upscale), `max_media` 400x300, attachments in chat.rs (550), action-row `allocate_ui_with_layout`.
 - Upstream merge risk: `embeds.rs` width lines (`card_cap` call sites), `features.rs` `LocalPrefs`, `settings.rs` Messages section.
+
+## Multi-select menus
+
+- Fork-only. A string select (`kind 3`) with `max_values > 1` is multi: option clicks toggle picks (list stays open), a `Done` footer submits all at once. Single-select (max_values 1/absent) unchanged: one click sends one value. NOT verified in the app.
+- State: `RustCord.select_picks: HashMap<(msg, custom_id), Vec<String>>` (`app.rs`, cleared on session reset and in `start_interaction` after submit). Until the first toggle the picks come from options with `default == true`.
+- Actions: `UiAction::PickOption { msg, custom_id, value, max, base }` handled in `ui/chat.rs`; helpers `toggle_pick`, `can_submit`, `picks_in_option_order`, `multi_label` in `ui/embeds.rs` (tests: `cargo test -p rustcord select_picks`). Done is enabled when picks >= `min_values` (default 1). Log: `op=select_submit msg= custom_id= count=` (no values).
+- Closed box label: comma-joined labels, `N selected` for more than 2.
+- Known nits (reviewer): `max_values` not clamped to Discord's 25; a `min_values` above `max_values` is unsatisfiable; picks for deleted messages stay until session reset; stale values (an option removed by an edit) still count in the length.
+- Upstream merge risk: `embeds.rs select_menu`, `chat.rs UiAction`, `app.rs` field, `interactions.rs start_interaction`.

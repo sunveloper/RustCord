@@ -214,6 +214,7 @@ impl RustCord {
     /// interaction of type 3, like the official client sends.
     pub(super) fn start_interaction(&mut self, channel: Id, msg: Id, component_type: u8, custom_id: String, values: Option<Vec<String>>) {
         self.open_select = None;
+        self.select_picks.remove(&(msg, custom_id.clone()));
         // One at a time, as in Discord (the controls are off meanwhile).
         if self.interaction.is_some() {
             return;

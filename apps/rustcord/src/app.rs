@@ -334,6 +334,8 @@ pub struct RustCord {
     pub bot_modal: Option<crate::ui::interactions::BotModal>,
     /// The open select menu of a message: (message, its custom id).
     pub open_select: Option<(Id, String)>,
+    /// Pending picks of multi-select menus: (message, custom id) -> values.
+    pub select_picks: std::collections::HashMap<(Id, String), Vec<String>>,
     pub search_input: String,
     /// The list of filters under the search box.
     pub search_suggest: crate::ui::search::SearchSuggest,
@@ -730,6 +732,7 @@ impl RustCord {
             interaction_failed: None,
             bot_modal: None,
             open_select: None,
+            select_picks: Default::default(),
             search_input: String::new(),
             search_suggest: Default::default(),
             show_dm_profile: true,
@@ -1257,6 +1260,7 @@ impl RustCord {
         self.interaction_failed = None;
         self.bot_modal = None;
         self.open_select = None;
+        self.select_picks.clear();
         self.inbox = None;
         self.gif_picker = None;
         self.custom_status_dialog = None;

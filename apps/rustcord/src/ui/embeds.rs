@@ -1245,8 +1245,20 @@ impl RustCord {
         let waiting = self.interaction_state(m.id, Some(&custom_id));
         let off = c.disabled || waiting.is_some();
         let fade = if off { 0.5 } else { 1.0 };
-        let current = c.options.iter().find(|o| o.default);
-        let label = current.map(|o| o.label.clone()).or_else(|| c.placeholder.clone()).unwrap_or_else(|| "Make a selection".into());
+        let multi = c.kind == 3 && c.max_values.unwrap_or(1) > 1;
+        let max = c.max_values.unwrap_or(1) as usize;
+        let min = c.min_values.unwrap_or(1) as usize;
+        // Multi: pending picks (client side), or the defaults until the first toggle.
+        let picks: Vec<String> = if !multi {
+            Vec::new()
+        } else if let Some(p) = self.select_picks.get(&(m.id, custom_id.clone())) {
+            p.clone()
+        } else {
+            c.options.iter().filter(|o| o.default).map(|o| o.value.clone()).collect()
+        };
+        let current = if multi { None } else { c.options.iter().find(|o| o.default) };
+        let multi_text = if picks.is_empty() { None } else { Some(multi_label(&c.options, &picks)) };
+        let label = current.map(|o| o.label.clone()).or(multi_text).or_else(|| c.placeholder.clone()).unwrap_or_else(|| "Make a selection".into());
         let open = !off && self.open_select.as_ref().is_some_and(|(msg, id)| *msg == m.id && *id == custom_id);
         let (rect, resp) = ui.allocate_exact_size(vec2(w, 40.0), if off { Sense::hover() } else { Sense::click() });
         let border = if open { BRAND } else { overlay(0.2) };
@@ -1259,7 +1271,7 @@ impl RustCord {
                 egui::Image::new(url).tint(Color32::WHITE.gamma_multiply(fade)).paint_at(ui, Rect::from_center_size(pos2(x + 11.0, rect.center().y), vec2(22.0, 22.0)));
                 x += 30.0;
             }
-            let fg = if current.is_some() { t.text_normal } else { t.text_muted };
+            let fg = if current.is_some() || !picks.is_empty() { t.text_normal } else { t.text_muted };
             let p = ui.painter_at(Rect::from_min_max(pos2(x, rect.top()), pos2(rect.right() - 34.0, rect.bottom())));
             super::paint_text_emoji(ui, &p, pos2(x, rect.center().y), &label, crate::style::medium(16.0), fg.gamma_multiply(fade));
         }
@@ -1277,7 +1289,8 @@ impl RustCord {
         }
         // The list: 8 px from the box, at most 282 px tall.
         let row_h = |o: &discord::model::SelectOption| if o.description.is_some() { 56.0 } else { 40.0 };
-        let list_h = (c.options.iter().map(row_h).sum::<f32>().max(40.0) + 2.0).min(282.0);
+        let footer_h = if multi { 44.0 } else { 0.0 };
+        let list_h = (c.options.iter().map(row_h).sum::<f32>().max(40.0) + 2.0).min(282.0) + footer_h;
         let below = rect.bottom() + 8.0 + list_h <= ui.ctx().screen_rect().bottom() - 8.0;
         let pos = if below { pos2(rect.left(), rect.bottom() + 8.0) } else { pos2(rect.left(), rect.top() - 8.0 - list_h) };
         let area = egui::Area::new(egui::Id::new(("select_list", m.id.0, &custom_id))).order(egui::Order::Foreground).fixed_pos(pos).show(ui.ctx(), |ui| {
@@ -1289,7 +1302,7 @@ impl RustCord {
                 .show(ui, |ui| {
                     ui.set_width(w - 2.0);
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                    egui::ScrollArea::vertical().max_height(list_h - 2.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(list_h - 2.0 - footer_h).show(ui, |ui| {
                         ui.set_width(w - 2.0);
                         if c.options.is_empty() {
                             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
@@ -1297,7 +1310,8 @@ impl RustCord {
                         }
                         for o in &c.options {
                             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h(o)), Sense::click());
-                            if resp.hovered() || o.default {
+                            let picked = if multi { picks.contains(&o.value) } else { o.default };
+                            if resp.hovered() || picked {
                                 ui.painter().rect_filled(r, 0.0, t.bg_hover);
                             }
                             let mut x = r.left() + 8.0;
@@ -1305,22 +1319,40 @@ impl RustCord {
                                 egui::Image::new(url).paint_at(ui, Rect::from_center_size(pos2(x + 11.0, r.center().y), vec2(22.0, 22.0)));
                                 x += 30.0;
                             }
-                            let p = ui.painter_at(Rect::from_min_max(pos2(x, r.top()), pos2(r.right() - if o.default { 36.0 } else { 8.0 }, r.bottom())));
+                            let p = ui.painter_at(Rect::from_min_max(pos2(x, r.top()), pos2(r.right() - if picked { 36.0 } else { 8.0 }, r.bottom())));
                             let ty = if o.description.is_some() { r.top() + 17.0 } else { r.center().y };
                             super::paint_text_emoji(ui, &p, pos2(x, ty), &o.label, strong(14.0), t.header_primary);
                             if let Some(d) = &o.description {
                                 super::paint_text_emoji(ui, &p, pos2(x, r.top() + 39.0), d, FontId::proportional(14.0), t.text_muted);
                             }
-                            if o.default {
+                            if picked {
                                 let cc = pos2(r.right() - 20.0, r.center().y);
                                 ui.painter().circle_filled(cc, 10.0, BRAND);
                                 ui.painter().text(cc, Align2::CENTER_CENTER, icon::CHECK, icon_font(10.0), Color32::WHITE);
                             }
                             if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                actions.push(UiAction::Interact { channel: m.channel_id, msg: m.id, component_type: c.kind, custom_id: custom_id.clone(), values: Some(vec![o.value.clone()]) });
+                                if multi {
+                                    actions.push(UiAction::PickOption { msg: m.id, custom_id: custom_id.clone(), value: o.value.clone(), max, base: picks.clone() });
+                                } else {
+                                    actions.push(UiAction::Interact { channel: m.channel_id, msg: m.id, component_type: c.kind, custom_id: custom_id.clone(), values: Some(vec![o.value.clone()]) });
+                                }
                             }
                         }
                     });
+                    if multi {
+                        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), footer_h), Sense::hover());
+                        ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0_f32, t.border_subtle));
+                        let ok = can_submit(picks.len(), min);
+                        let btn = Rect::from_center_size(pos2(r.right() - 48.0, r.center().y), vec2(76.0, 30.0));
+                        let br = ui.interact(btn, egui::Id::new(("select_done", m.id.0, &custom_id)), if ok { Sense::click() } else { Sense::hover() });
+                        let bg = if ok { if br.hovered() { BRAND.gamma_multiply(0.85) } else { BRAND } } else { BRAND.gamma_multiply(0.4) };
+                        ui.painter().rect_filled(btn, 4.0, bg);
+                        ui.painter().text(btn.center(), Align2::CENTER_CENTER, "Done", strong(14.0), Color32::WHITE);
+                        if ok && br.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                            log::info!("op=select_submit msg={} custom_id={} count={}", m.id, custom_id, picks.len());
+                            actions.push(UiAction::Interact { channel: m.channel_id, msg: m.id, component_type: c.kind, custom_id: custom_id.clone(), values: Some(picks_in_option_order(&c.options, &picks)) });
+                        }
+                    }
                 });
         });
         // A click anywhere else (not on the box, which toggles) or Esc closes it.
@@ -1329,6 +1361,33 @@ impl RustCord {
             actions.push(UiAction::ToggleSelect { msg: m.id, custom_id });
         }
     }
+}
+
+/// Toggle `value` in a multi-select's pending picks. Returns false when an add is refused at `max`.
+pub(super) fn toggle_pick(picks: &mut Vec<String>, value: &str, max: usize) -> bool {
+    if let Some(i) = picks.iter().position(|p| p == value) {
+        picks.remove(i);
+        true
+    } else if picks.len() < max {
+        picks.push(value.to_string());
+        true
+    } else {
+        false
+    }
+}
+
+fn can_submit(n: usize, min: usize) -> bool {
+    n >= min
+}
+
+fn picks_in_option_order(options: &[discord::model::SelectOption], picks: &[String]) -> Vec<String> {
+    options.iter().filter(|o| picks.contains(&o.value)).map(|o| o.value.clone()).collect()
+}
+
+/// Closed-box text of a multi-select: the labels, or "N selected" past two.
+fn multi_label(options: &[discord::model::SelectOption], picks: &[String]) -> String {
+    let labels: Vec<&str> = options.iter().filter(|o| picks.contains(&o.value)).map(|o| o.label.as_str()).collect();
+    if labels.len() > 2 { format!("{} selected", labels.len()) } else { labels.join(", ") }
 }
 
 /// A bot button as Discord draws it: 32 px tall, 12 px at the sides, 14 px
@@ -1399,6 +1458,23 @@ fn component_button(ui: &mut Ui, m: &Message, c: &Component, waiting: Option<boo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn select_picks_toggle_and_submit() {
+        let mut p = vec![];
+        assert!(super::toggle_pick(&mut p, "a", 2));
+        assert!(super::toggle_pick(&mut p, "b", 2));
+        assert!(!super::toggle_pick(&mut p, "c", 2));
+        assert!(super::toggle_pick(&mut p, "a", 2));
+        assert_eq!(p, vec!["b"]);
+        assert!(super::can_submit(1, 1) && !super::can_submit(0, 1) && super::can_submit(0, 0));
+        let o = |v: &str| discord::model::SelectOption { label: v.to_uppercase(), value: v.into(), description: None, emoji: None, default: false };
+        let opts = [o("a"), o("b"), o("c")];
+        let picks = vec!["c".to_string(), "a".to_string()];
+        assert_eq!(super::picks_in_option_order(&opts, &picks), vec!["a", "c"]);
+        assert_eq!(super::multi_label(&opts, &picks), "A, C");
+        assert_eq!(super::multi_label(&opts, &["a".into(), "b".into(), "c".into()]), "3 selected");
+    }
+
     #[test]
     fn card_cap_lifts_only_when_wide() {
         assert_eq!(super::card_cap(false, 600.0), 600.0);
