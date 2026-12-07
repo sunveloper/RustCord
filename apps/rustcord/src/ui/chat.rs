@@ -4082,6 +4082,10 @@ impl RustCord {
                     // A huge paste scrolls inside the box instead of growing it
                     // past the window.
                     let max_h = (ui.ctx().screen_rect().height() * 0.4).min(300.0).max(56.0);
+                    // ui.horizontal hands the row a max_rect only interact_size.y
+                    // tall and ScrollArea clamps to the available size, so lift
+                    // the cap first or the box never grows.
+                    ui.set_max_height(max_h);
                     let mut out = ScrollArea::vertical()
                         .id_salt(("composer_scroll", ch.0))
                         .max_height(max_h)
