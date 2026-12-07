@@ -411,7 +411,8 @@ impl RustCord {
             ServerDialog::DeleteChannel { channel, category } => {
                 let (channel, category) = (*channel, *category);
                 let Some(name) = self.store.channels.get(&channel).map(crate::store::Store::channel_label) else { return };
-                let (title, what) = if category { ("Delete Category", name) } else { ("Delete Channel", format!("#{name}")) };
+                let thread = self.store.channels.get(&channel).is_some_and(|c| channel_kind::is_thread(c.kind));
+                let (title, what) = if category { ("Delete Category", name) } else if thread { ("Delete Thread", name) } else { ("Delete Channel", format!("#{name}")) };
                 let off = modal(ctx, &t, title, |ui| {
                     ui.label(RichText::new(format!("Are you sure you want to delete {what}? This cannot be undone.")).color(t.text_normal));
                     ui.add_space(16.0);

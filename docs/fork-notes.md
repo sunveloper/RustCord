@@ -19,6 +19,6 @@ Local notes for the `sunveloper` branch. Not upstream.
 
 - Fork-only addition; upstream has no thread menu.
 - Items: Mute Thread / Unmute Thread, Notification Settings (default label "Use Channel Default"), Delete Thread (danger; only with MANAGE_THREADS or thread owner), Copy Thread ID. Nothing else.
-- `ui/sidebar.rs`: `ChannelRow::Thread` arm sets `channel_menu` on `secondary_clicked()`. `ui/channel_menu.rs`: `thread_menu_rows`, `thread_can_delete` (unit test). Delete reuses `ChannelAct::Delete` (dialog text says "channel", not thread).
+- `ui/sidebar.rs`: `ChannelRow::Thread` arm sets `channel_menu` on `secondary_clicked()`. `ui/channel_menu.rs`: `thread_menu_rows`, `thread_can_delete` (unit test). Delete reuses `ChannelAct::Delete` (`ui/server.rs` `ServerDialog::DeleteChannel` shows title/button "Delete Thread" and the plain thread name, no `#`, when the target is a thread).
 - Works without joined state (`member` null).
 - NOT manually verified in the app.
