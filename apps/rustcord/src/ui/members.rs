@@ -41,7 +41,7 @@ impl RustCord {
                 .unwrap_or(t.interactive_normal)
         };
 
-        let list = self.store.member_lists.get(&(gid, list_id));
+        let list = self.store.member_lists.get(&(gid, list_id.clone()));
         let show_member_count = self.rencord.enabled("MemberCount").is_some_and(|e| e.settings.bool("memberList"));
         let platform_cfg = self
             .rencord
@@ -54,13 +54,45 @@ impl RustCord {
         let mut menu: Option<(User, egui::Pos2)> = None;
         let mut need_more = false;
         let mut loaded_items = 0;
+        // Fail-soft state for a list that never arrives: (first shown, last seen, resent), egui time in s.
+        let wait_id = egui::Id::new(("member_list_wait", ch.0));
+        let now = ui.input(|i| i.time);
+        let mut resub = false;
+        let mut timed_out = false;
+        if list.is_some() {
+            ui.data_mut(|d| d.remove::<(f64, f64, bool)>(wait_id));
+        } else {
+            let (mut first, last, mut resent) = ui.data_mut(|d| d.get_temp::<(f64, f64, bool)>(wait_id)).unwrap_or((now, now, false));
+            // Panel was hidden meanwhile: start the wait over.
+            if now - last > 1.5 {
+                (first, resent) = (now, false);
+            }
+            if first == now {
+                log::info!("op=member_list state=waiting guild={gid} channel={ch} list_id={list_id} known_lists={}", self.store.member_lists.keys().filter(|k| k.0 == gid).map(|k| k.1.as_str()).collect::<Vec<_>>().join(","));
+            }
+            if now - first > 4.0 && !resent {
+                resent = true;
+                resub = true;
+                log::info!("op=member_list state=resubscribe guild={gid} channel={ch} list_id={list_id}");
+            }
+            timed_out = now - first > 8.0;
+            ui.data_mut(|d| d.insert_temp(wait_id, (first, now, resent)));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+        }
+        let mut retry = false;
         ScrollArea::vertical().id_salt(("members", ch.0)).auto_shrink([false, false]).show(ui, |ui| {
             // Discord: rows exactly 44 px apart, each group heading 20 px below.
             ui.spacing_mut().item_spacing.y = 0.0;
             let Some(list) = list else {
                 ui.add_space(30.0);
                 ui.vertical_centered(|ui| {
-                    ui.spinner();
+                    if timed_out {
+                        ui.label(RichText::new("No member list for this channel").size(14.0).color(t.text_muted));
+                        ui.add_space(6.0);
+                        retry = ui.link("Retry").on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+                    } else {
+                        ui.spinner();
+                    }
                 });
                 return;
             };
@@ -209,6 +241,13 @@ impl RustCord {
         // total" stayed true and this asked for a window more every frame —
         // and Discord ends the session (4002) when a subscription has more
         // ranges than it accepts, then again after every reconnect.
+        if retry {
+            log::info!("op=member_list state=retry_clicked guild={gid} channel={ch} list_id={list_id}");
+            ui.data_mut(|d| d.remove::<(f64, f64, bool)>(wait_id));
+        }
+        if resub || retry {
+            self.subscribe_members(ch);
+        }
         if need_more {
             let w = self.member_windows.entry(ch).or_insert(1);
             if *w < crate::backend::MAX_MEMBER_WINDOWS && loaded_items >= *w * 100 {
