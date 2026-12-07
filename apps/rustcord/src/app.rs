@@ -179,6 +179,8 @@ pub struct RustCord {
     pub restore_nav: Option<(Option<Id>, Option<Id>)>,
     /// nav.json has changes to write (since when).
     pub nav_dirty: std::cell::Cell<Option<Instant>>,
+    /// Unsent drafts and files kept across restarts (drafts.rs).
+    pub draft_sync: crate::drafts::DraftSync,
     /// A keyboard zoom not written to prefs.json yet (since when).
     pub zoom_unsaved: Option<Instant>,
 
@@ -647,6 +649,7 @@ impl RustCord {
             scroll_restore: Default::default(),
             restore_nav: nav.as_ref().map(|n| (n.guild, n.channel)),
             nav_dirty: Default::default(),
+            draft_sync: Default::default(),
             zoom_unsaved: None,
             drafts: HashMap::new(),
             reply: None,
@@ -949,8 +952,12 @@ impl RustCord {
     fn leave_account(&mut self, next: Option<Id>) {
         self.screen = Screen::Main;
         self.save_nav();
+        self.save_drafts();
         self.leave_voice();
         self.reset_session();
+        // Unsent files belong to the account that leaves (its copies stay in its folder).
+        self.uploads.clear();
+        self.draft_sync.unload();
         self.close_session_ui();
         self.forget_loaded();
         self.ctx.forget_all_images();
@@ -4153,6 +4160,7 @@ impl eframe::App for RustCord {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_nav();
+        self.save_drafts();
         self.save_window_place();
         if self.zoom_unsaved.take().is_some() {
             self.save_prefs();
@@ -4218,6 +4226,7 @@ impl eframe::App for RustCord {
         if self.nav_dirty.get().is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
             self.save_nav();
         }
+        self.tick_drafts();
         self.save_folds_when_due(ctx);
         // Watched every frame (edges only count once), used by the message box.
         self.compose.paste_key = crate::clipboard::paste_pressed() && ctx.input(|i| i.focused);

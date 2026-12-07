@@ -15,6 +15,7 @@ mod audio;
 mod backend;
 mod browser_locale;
 mod demo;
+mod drafts;
 mod diagnostics;
 mod emoji;
 mod emoji_data;

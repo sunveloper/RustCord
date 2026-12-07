@@ -44,3 +44,16 @@ Local notes for the `sunveloper` branch. Not upstream.
 - `features.rs` `LocalPrefs::default`: `spellcheck: false`. `spellcheck.rs` `ENABLED` initial value `false` (no red underlines before prefs load).
 - `LocalPrefs` is `#[serde(default)]`: a missing key follows the new default (fresh profiles); a saved `spellcheck=true` stays true.
 - Toggle: Settings -> Appearance -> Chat Box -> Spellcheck (`ui/settings.rs` `appearance_tab`), or right-click the message box -> Spellcheck. The earlier note "Text & Images" was wrong (corrected). Owner confirmed turning it off removes the red underline; a saved `spellcheck=true` in prefs.json beats the new default, so an existing profile must switch it off once.
+
+## Draft persistence
+
+- Fork-only. Unsent message-box text and attached-but-unsent files (incl. pasted images) survive restart, per account. NOT verified in the app.
+- Code: `apps/rustcord/src/drafts.rs` (`DraftSync`, `RustCord::tick_drafts/save_drafts/restore_drafts`, pure fns `parse`, `to_json`, `sanitize`, `prune_missing`, `merge_text`, `orphans`; tests `cargo test -p rustcord drafts`).
+- Files (account config folder, beside `nav.json`): `drafts.json` = `{ "<channel_id>": { "text": "...", "files": [ { "name", "path", "size", "is_image" } ] } }`; folder `draft_files/` = copies of in-memory uploads (`<channel>-<ms>-<n>-<sanitized name>`).
+- Save: `tick_drafts` (called each frame next to the `nav_dirty` flush in `app.rs` update) snapshots `drafts` + `uploads` uris; on change, writes 1.5 s later; also in `on_exit` and `leave_account`. Skips write if JSON equals last written. Empty entries dropped; no entries = `drafts.json` deleted. Same skip rules as `save_nav` (demo, non-Main screen, RUSTCORD_KEEP_OTHERS test window).
+- Disk uploads store the user's path (never deleted by us). Memory uploads are copied once to `draft_files/`; the copy is deleted when the upload is sent or removed (detected on the next save), 60 s later so a send still reading it is safe. A corrupt `drafts.json` is renamed `drafts.json.bad`, logged at ERROR, and `draft_files/` is NOT swept.
+- Restore: once `account` is known (`restored_for` != account), text goes only into empty slots (`merge_text`), files only into channels with no uploads. Missing files are pruned (logged). Images <= 8 MiB are read back into memory for the preview; others stay `Disk`. Orphans in `draft_files/` not named by `drafts.json` (and not live copies) are deleted at restore.
+- Deleted channel (`remove_channel_and_navigate`) drops out via the normal snapshot diff. Account switch: `leave_account` saves, clears `uploads`, unloads.
+- Privacy: plain text on disk in the account folder. Logs (`op=drafts_*`) carry counts/ids only.
+- Known limits: a >8 MiB pasted image restores as `Disk` of our copy; it is swept at the next start after sending. Reply/edit state not kept. Legacy single-login adoption also copies `drafts.json` (`accounts.rs`).
+- Upstream merge risk: `app.rs` (`draft_sync` field, `tick_drafts`, `save_drafts` calls in `on_exit`/`leave_account`), `main.rs` (`mod drafts`), `accounts.rs` file list.

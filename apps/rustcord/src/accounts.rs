@@ -140,7 +140,7 @@ impl Saved {
         store_token(id, &token);
         if let (Some(old), Some(new)) = (config_dir(), config_folder(id)) {
             let _ = std::fs::create_dir_all(&new);
-            for name in ["nav.json", "presence.json"] {
+            for name in ["nav.json", "presence.json", "drafts.json"] {
                 let _ = std::fs::copy(old.join(name), new.join(name));
             }
         }
