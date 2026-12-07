@@ -35,4 +35,4 @@ Local notes for the `sunveloper` branch. Not upstream.
 - Fork-only; upstream default is `true`, so a merge from main may conflict on that line.
 - `features.rs` `LocalPrefs::default`: `spellcheck: false`. `spellcheck.rs` `ENABLED` initial value `false` (no red underlines before prefs load).
 - `LocalPrefs` is `#[serde(default)]`: a missing key follows the new default (fresh profiles); a saved `spellcheck=true` stays true.
-- Toggle: Settings -> Text & Images -> Spellcheck.
+- Toggle: Settings -> Appearance -> Chat Box -> Spellcheck (`ui/settings.rs` `appearance_tab`), or right-click the message box -> Spellcheck. The earlier note "Text & Images" was wrong (corrected). Owner confirmed turning it off removes the red underline; a saved `spellcheck=true` in prefs.json beats the new default, so an existing profile must switch it off once.
