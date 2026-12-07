@@ -29,3 +29,10 @@ Local notes for the `sunveloper` branch. Not upstream.
 - `ui/sidebar.rs`: `ChannelRow::Thread` arm sets `channel_menu` on `secondary_clicked()`. `ui/channel_menu.rs`: `thread_menu_rows`, `thread_can_delete` (unit test). Delete reuses `ChannelAct::Delete` (`ui/server.rs` `ServerDialog::DeleteChannel` shows title/button "Delete Thread" and the plain thread name, no `#`, when the target is a thread).
 - Works without joined state (`member` null).
 - NOT manually verified in the app.
+
+## Spellcheck default off
+
+- Fork-only; upstream default is `true`, so a merge from main may conflict on that line.
+- `features.rs` `LocalPrefs::default`: `spellcheck: false`. `spellcheck.rs` `ENABLED` initial value `false` (no red underlines before prefs load).
+- `LocalPrefs` is `#[serde(default)]`: a missing key follows the new default (fresh profiles); a saved `spellcheck=true` stays true.
+- Toggle: Settings -> Text & Images -> Spellcheck.

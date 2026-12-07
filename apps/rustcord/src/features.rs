@@ -532,7 +532,7 @@ impl LocalPrefs {
 impl Default for LocalPrefs {
     fn default() -> Self {
         Self { zoom: 1.0, reduced_motion: false, hour24: false, sidebar_width: crate::ui::SIDEBAR_DEFAULT, theme_color: None,
-            spellcheck: true,
+            spellcheck: false,
             self_mute: false,
             self_deaf: false,
             // Off until switched on: it contacts RustCord's own server.

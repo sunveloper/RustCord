@@ -32,7 +32,7 @@ struct Shared {
 static SHARED: OnceLock<Shared> = OnceLock::new();
 /// The user's "Spellcheck" switch (Settings → Text & Images, and the message
 /// box's right-click menu).
-pub static ENABLED: AtomicBool = AtomicBool::new(true);
+pub static ENABLED: AtomicBool = AtomicBool::new(false);
 
 fn shared() -> &'static Shared {
     SHARED.get_or_init(|| Shared { cache: Default::default(), jobs: Mutex::new(None) })
