@@ -4,6 +4,7 @@ mod accounts;
 mod app;
 mod cache;
 mod clipboard;
+mod i18n;
 mod quest_video;
 mod registry;
 mod rpc;
@@ -29,6 +30,8 @@ mod video_player;
 mod net_images;
 mod lottie;
 mod palette;
+mod paths;
+mod presence;
 mod shortcodes;
 mod spellcheck;
 mod highlight;
@@ -86,6 +89,7 @@ fn main() -> eframe::Result<()> {
     linux::init();
     diagnostics::close_other_instances();
     diagnostics::idle::start();
+    i18n::init();
     let demo = std::env::args().any(|a| a == "--demo");
     // The network thread and the saved login's session start now, while the
     // window, its GPU context and the fonts are being set up.
@@ -103,7 +107,7 @@ fn main() -> eframe::Result<()> {
     // window's traffic lights, over the left end of that bar. On Windows it
     // can be Windows' own instead (see window_frame.rs).
     #[cfg(not(target_os = "macos"))]
-    let viewport = viewport.with_decorations(cfg!(windows) && features::windows_title_bar(accounts::config_dir().as_deref()));
+    let viewport = viewport.with_decorations(cfg!(windows) && features::windows_title_bar(paths::config_dir().as_deref()));
     #[cfg(target_os = "macos")]
     let viewport = viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
     let options = eframe::NativeOptions { viewport, ..Default::default() };
