@@ -487,6 +487,8 @@ pub struct RustCord {
     tray_usable: bool,
     /// The window is hidden in the notification area.
     window_hidden: bool,
+    /// `--minimized` launch: hide once, on the first frame (see `update`).
+    start_minimized: bool,
     /// The window's size while it was last shown (see `raw_input_hook`).
     laid_out_at: Option<egui::Rect>,
     /// RustCord is quitting for real (the tray's Quit, a restart, another
@@ -837,6 +839,7 @@ impl RustCord {
             tray,
             tray_usable,
             window_hidden: false,
+            start_minimized: crate::start_minimized(&std::env::args().skip(1).collect::<Vec<_>>()),
             quitting: false,
             laid_out_at: None,
             window_file,
@@ -4267,6 +4270,16 @@ impl eframe::App for RustCord {
             // RustCord was launched again: that one replaces this one.
             if crate::linux::quit_asked() {
                 self.quit(ctx);
+            }
+        }
+        if self.start_minimized && (self.hwnd != 0 || !cfg!(windows)) {
+            self.start_minimized = false;
+            let tray = self.prefs.minimize_to_tray && self.tray_available();
+            log::info!("op=start_minimized tray={tray}");
+            if tray {
+                self.hide_to_tray(ctx);
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
         }
         self.tray_actions(ctx);

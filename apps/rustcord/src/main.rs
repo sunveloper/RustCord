@@ -72,6 +72,24 @@ fn app_icon() -> egui::IconData {
     }
 }
 
+/// `--minimized`: start hidden in the tray (or on the taskbar), like Discord's `--start-minimized`.
+pub fn start_minimized(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--minimized")
+}
+
+#[cfg(test)]
+mod start_minimized_tests {
+    use super::start_minimized;
+
+    #[test]
+    fn start_minimized_flag() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(start_minimized(&a(&["--demo", "--minimized"])));
+        assert!(!start_minimized(&a(&["--demo"])));
+        assert!(!start_minimized(&a(&[])));
+    }
+}
+
 fn main() -> eframe::Result<()> {
     // Before anything (the log, the saved accounts) is written there.
     cache::make_folders_private();

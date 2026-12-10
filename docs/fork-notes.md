@@ -107,3 +107,13 @@ Gotcha: egui 0.29.1 clamps a `ScrollArea` to its available rect and inherits the
 Log: `op=long_message_to_file len= limit= filename= channel=` (never the text).
 
 Files: ui/chat.rs (composer + send branch), drafts.rs (name fn). Upstream merge risk: the composer TextEdit is now wrapped in a ScrollArea closure; upstream edits to that block will conflict.
+
+## Start minimized and startup script
+- `--minimized` (main.rs `start_minimized(args)`, handled in `RustCord::update` first frame once hwnd is known): hides to tray via `hide_to_tray` when `prefs.minimize_to_tray && tray_available()`, else `ViewportCommand::Minimized(true)`. Logs `op=start_minimized tray=<bool>`. `restart()` forwards args, so the flag survives a restart.
+- `scripts/install-startup.py [--exe PATH] [--disable-discord] [--remove]` (stdlib, Windows only, HKCU). Default exe `%LOCALAPPDATA%\Programs\RustCord\rustcord.exe`.
+  - Writes `Run\RustCord` = `"<exe>" --minimized`; ALWAYS rewrites `Explorer\StartupApproved\Run\RustCord` (REG_BINARY, 12 bytes): first byte `02` enabled, `03` disabled.
+  - `--disable-discord`: sets `StartupApproved\Run\Discord` and `StartupApproved\StartupFolder\Discord.lnk` to `03`, deletes nothing. Discord stock uses `Run\Discord` + `Startup\Discord.lnk`.
+  - `--remove`: deletes the RustCord Run value and its StartupApproved value.
+  - Prints one line per action. Exit 0 ok; 1 on error or non-Windows (one-line reason on stderr).
+  - Gotcha: Windows or an app uninstall may flip StartupApproved to `03`; hence rewritten every run.
+  - Tests: `python scripts/test_install_startup.py` (no registry access).
