@@ -25,6 +25,10 @@ const GRID_W: f32 = 516.0;
 fn card_cap(wide: bool, cap: f32) -> f32 {
     if wide { f32::INFINITY } else { cap }
 }
+/// Min width of a classic card's text column: fills `col_w` when wide or wrapped, else hugs content.
+fn card_min_width(wide: bool, floor: f32, col_w: f32, wrapped: bool) -> f32 {
+    if wide || wrapped { col_w } else { floor.min(col_w) }
+}
 const BRAND: Color32 = Color32::from_rgb(0x58, 0x65, 0xf2);
 const BRAND_HOVER: Color32 = Color32::from_rgb(0x47, 0x52, 0xc4);
 /// `revealed` keys for spoilered embeds: this + the embed's index.
@@ -771,14 +775,12 @@ impl RustCord {
                     let col_w = (inner_w - thumb_w).max(120.0);
                     ui.vertical(|ui| {
                         ui.set_max_width(col_w);
-                        ui.set_min_width(floor.min(col_w));
+                        ui.set_min_width(card_min_width(wide, floor, col_w, false));
                         ui.spacing_mut().item_spacing.y = 0.0;
                         self.markup_wrapped.set(false);
                         self.embed_text(ui, m, e, parts, col_w, actions);
                         // Text that wrapped fills the whole width.
-                        if self.markup_wrapped.get() {
-                            ui.set_min_width(col_w);
-                        }
+                        ui.set_min_width(card_min_width(wide, floor, col_w, self.markup_wrapped.get()));
                     });
                     if let Some(th) = thumb {
                         ui.add_space(16.0);
@@ -1473,6 +1475,14 @@ mod tests {
         assert_eq!(super::picks_in_option_order(&opts, &picks), vec!["a", "c"]);
         assert_eq!(super::multi_label(&opts, &picks), "A, C");
         assert_eq!(super::multi_label(&opts, &["a".into(), "b".into(), "c".into()]), "3 selected");
+    }
+
+    #[test]
+    fn card_min_width_fills_when_wide() {
+        assert_eq!(super::card_min_width(true, 100.0, 500.0, false), 500.0);
+        assert_eq!(super::card_min_width(false, 100.0, 500.0, false), 100.0);
+        assert_eq!(super::card_min_width(false, 100.0, 500.0, true), 500.0);
+        assert_eq!(super::card_min_width(false, 900.0, 500.0, false), 500.0);
     }
 
     #[test]

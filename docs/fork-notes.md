@@ -72,6 +72,7 @@ Found while building the Windows installer from the composer-scroll-height-fix w
 - Fork-only. Settings -> Appearance -> Messages -> "Full-width cards"; prefs key `wide_cards` (`LocalPrefs`, default true; old prefs.json without the key follows the default). Off = upstream caps. NOT verified in the app.
 - Helper `card_cap(wide, cap)` in `ui/embeds.rs` (tests: `cargo test -p rustcord card_cap`; prefs: `cargo test -p rustcord wide_cards`).
 - Follow the switch: classic embed `max_w` default (GRID_W+5) and rich-gallery 520; Components V2 container (600), section (560), media gallery (520; grid height capped 420 in wide mode), separator line (560), select menu (400, fills container).
+- Classic embed text column min width = `card_min_width(wide, floor, col_w, wrapped)`: wide on => always `col_w` (card fills `min(available_width, max_w)`, never shrinks to short text); wide off => shrink-to-content (`floor`) unless text wrapped. Tests: `cargo test -p rustcord card_min_width`. Other card kinds (V2 container/section, music card) already use `available_width().min(card_cap)`: unchanged.
 - Not changed: embed card widened to big media (media width + 32), single image `fit` limits (images never upscale), `max_media` 400x300, attachments in chat.rs (550), action-row `allocate_ui_with_layout`.
 - Upstream merge risk: `embeds.rs` width lines (`card_cap` call sites), `features.rs` `LocalPrefs`, `settings.rs` Messages section.
 
