@@ -489,6 +489,8 @@ pub struct RustCord {
     window_hidden: bool,
     /// `--minimized` launch: hide once, on the first frame (see `update`).
     start_minimized: bool,
+    /// Frames drawn since `hwnd` is known while `start_minimized` is pending.
+    start_min_frames: u32,
     /// The window's size while it was last shown (see `raw_input_hook`).
     laid_out_at: Option<egui::Rect>,
     /// RustCord is quitting for real (the tray's Quit, a restart, another
@@ -586,6 +588,27 @@ impl Launch {
             backend.send(Command::Login { session: LAUNCH_SESSION, account: Some(*id), token: token.clone() });
         }
         Self { accounts, session }
+    }
+}
+
+/// `--minimized`: hide only after eframe has really shown the window (it
+/// shows it after the first paint), else the later show undoes `to_tray`.
+fn should_start_minimized_now(pending: bool, hwnd: isize, frames_since_hwnd: u32, windows: bool) -> bool {
+    pending && (hwnd != 0 || !windows) && frames_since_hwnd >= 3
+}
+
+#[cfg(test)]
+mod start_minimized_gate_tests {
+    use super::should_start_minimized_now as g;
+
+    #[test]
+    fn start_minimized_waits_for_shown_window() {
+        assert!(!g(true, 5, 1, true));
+        assert!(!g(true, 5, 2, true));
+        assert!(g(true, 5, 3, true));
+        assert!(!g(true, 0, 9, true));
+        assert!(!g(false, 5, 9, true));
+        assert!(g(true, 0, 3, false));
     }
 }
 
@@ -840,6 +863,7 @@ impl RustCord {
             tray_usable,
             window_hidden: false,
             start_minimized: crate::start_minimized(&std::env::args().skip(1).collect::<Vec<_>>()),
+            start_min_frames: 0,
             quitting: false,
             laid_out_at: None,
             window_file,
@@ -1080,6 +1104,13 @@ impl RustCord {
     /// Bring the window back from the notification area (or up from the
     /// taskbar, if it was only minimized).
     fn show_window(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        log::info!(
+            "op=show_window hwnd={} visible_before={} hidden_flag={}",
+            self.hwnd,
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.hwnd as _) != 0 },
+            self.window_hidden
+        );
         if cfg!(windows) && self.window_hidden {
             crate::tray::from_tray(self.hwnd);
             // Its taskbar button is a new one: put the badge back on it once
@@ -4273,9 +4304,12 @@ impl eframe::App for RustCord {
             }
         }
         if self.start_minimized && (self.hwnd != 0 || !cfg!(windows)) {
+            self.start_min_frames += 1;
+        }
+        if should_start_minimized_now(self.start_minimized, self.hwnd, self.start_min_frames, cfg!(windows)) {
             self.start_minimized = false;
             let tray = self.prefs.minimize_to_tray && self.tray_available();
-            log::info!("op=start_minimized tray={tray}");
+            log::info!("op=start_minimized tray={tray} frames={}", self.start_min_frames);
             if tray {
                 self.hide_to_tray(ctx);
             } else {
