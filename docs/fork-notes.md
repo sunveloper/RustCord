@@ -19,6 +19,7 @@ Local notes for the `sunveloper` branch. Not upstream.
 
 - Remotes: `origin` = sunveloper/RustCord (fork), `upstream` = VRonGitHub/RustCord. Upstream squash-merges; `sunveloper` carries merge commits.
 - Update: in `C:/1/_Rust/RustCord` (main) `git fetch --all`, `git merge --ff-only upstream/main`, then in the `sunveloper` worktree `git merge --no-ff main`. 2026-12-07 merge (`43d2c28`) of upstream up to `3f4a5eb` had no conflicts; `cargo check -p rustcord` passed. 2026-12-10: `upstream/main` (`7fa54a5`, 0.4.47) was already contained in `sunveloper` (`git merge-base --is-ancestor upstream/main sunveloper`): check this before merging.
+- 2026-12-13 merge of `upstream/main` (`23e65b9`, 88 commits) conflicted in 9 files (15 hunks). Resolution rule: keep every fork feature below, adopt upstream's newer code, port a fork behaviour onto upstream's code when upstream dropped it (`app.rs` `start_minimized` = `--minimized` OR `autostart::started_minimized()`; `show_window` `pub(crate)` + `op=show_window` log; `chat.rs` RTL selection slot + `composer_scroll`; `members.rs` placeholder rows + timed-out Retry; `embeds.rs` `footer_h` + upstream's `options` list + both test sets; `interactions.rs` `select_picks.remove` + `store.lurking_in` guard; `voice_menu.rs` upstream's `radio_row_sub`, its fork-only `device_subtitle`/`default_subtitle` dropped because `VoiceUi::device_subtitle` now does the same job — see the entry below). Updater left disabled (`updater.rs` `start` returns `None`, settings row shows the disabled note).
 - Checkout layout (2026-12-10): the `sunveloper` worktree was removed and `C:/1/_Rust/RustCord` is now checked out on `sunveloper` (all fork-only code lives there; `main` has none of it, e.g. no `wide_cards`). Work and commit there, then `git push origin sunveloper`. Check `git branch --show-current` first.
 - Build: PATH needs `/c/Program Files/CMake/bin` first (also for `cargo test`/`cargo check`: mingw cmake breaks `libopus_sys`); `cmd //c build-installer.cmd`; install with `python scripts/install.py` (see "Install script and start minimized"). Remove `target/*/build/libopus_sys*` if CMake fails. Corrected 2026-12-10: the old note "`/S` hangs, use `--silent`" was wrong; `/S --no-launch` works. It hung because Git Bash rewrote `/S` into a path (set `MSYS_NO_PATHCONV=1`) and a same-version reinstall then waited on the 'Reinstall' dialog.
 - Debug builds: use a throwaway worktree, never commit its logging.
@@ -42,16 +43,15 @@ Found while building the Windows installer from the composer-scroll-height-fix w
 
 ## Device names in the voice menu
 
-- Fork-only tweak; a merge from upstream may conflict on these lines.
-- `ui/voice_menu.rs`: `device_subtitle` returns `Default – <name>` (new `default_subtitle`, unit test `default_subtitle_tests`) instead of the literal `Default` when no device is pinned; name from `voice_ui.devices.default_input/default_output`, falls back to `Default` while the list is unloaded.
-- Input/output submenu radio list uses `c.label` for every row (`System Default – <name>` from `VoiceUi::device_choices`). `radio_row` clips the text at the radio and shows the full label on hover.
+- Was a fork-only tweak; upstream now does it itself: `VoiceUi::device_subtitle` (`voice_call.rs`, test `the_default_device_row_names_the_device_like_discord`) names the default device ("Windows Default (<device>)" on Windows, the plain "macOS Default" / "System Default" elsewhere) and a pinned one by its name. The fork's `ui/voice_menu.rs` `device_subtitle`, `default_subtitle` and `default_subtitle_tests` became dead code in the 2026-12-13 merge and were deleted — do not re-add them.
+- Input/output submenu radio list: the unpinned row (`c.id.is_none()`, "System Default") draws with upstream's `radio_row_sub(ui, &t, default_label, default_sub, sel)` — `voice_call::system_default_name()` plus the device's name —; every other row uses `c.label`. `radio_row` clips the text at the radio and shows the full label on hover. (Before the 2026-12-13 merge every row used `c.label`.)
 - Settings -> Voice already showed names (`VoiceUi::device_label`), unchanged.
 - NOT verified in the app.
 
 ## Spellcheck default off
 
 - Fork-only; upstream default is `true`, so a merge from main may conflict on that line.
-- `features.rs` `LocalPrefs::default`: `spellcheck: false`. `spellcheck.rs` `ENABLED` initial value `false` (no red underlines before prefs load).
+- `features.rs` `LocalPrefs::default`: `spellcheck: false`. `spellcheck.rs` `ENABLED` initial value `false` (no red underlines before prefs load). The 2026-12-13 merge kept it off (upstream's line there is `spellcheck: true`) and adopted upstream's `time_format: None` from the same hunk.
 - `LocalPrefs` is `#[serde(default)]`: a missing key follows the new default (fresh profiles); a saved `spellcheck=true` stays true.
 - Toggle: Settings -> Appearance -> Chat Box -> Spellcheck (`ui/settings.rs` `appearance_tab`), or right-click the message box -> Spellcheck. The earlier note "Text & Images" was wrong (corrected). Owner confirmed turning it off removes the red underline; a saved `spellcheck=true` in prefs.json beats the new default, so an existing profile must switch it off once.
 
@@ -88,8 +88,8 @@ Found while building the Windows installer from the composer-scroll-height-fix w
 
 ## Member list spinner
 - Symptom: right sidebar spins forever after 'Show Member List'. Root cause confirmed and fixed for threads/forum posts (see Root cause/Fix below); mitigation kept for other cases.
-- Mechanism: `members.rs member_list_ui` draws `ui.spinner()` while `store.member_lists[(guild, list_id)]` is absent. Key is filled only by GUILD_MEMBER_LIST_UPDATE (`store.rs member_list_update`, keyed by Discord's `id`), after op 37 (`backend.rs member_subscription`). If our computed `list_id_for` differs from Discord's id, the list is stored under another key and the spinner never ends.
-- Mitigation (`members.rs`): timer per channel in egui temp data (`member_list_wait`). >4 s: one automatic `subscribe_members`; >8 s: text 'No member list for this channel' + Retry link (re-sends subscribe, restarts timer). Timer resets when the panel was hidden >1.5 s.
+- Mechanism: `members.rs member_list_ui` draws stand-in rows (upstream's `chat_placeholder::user_rows` since the 2026-12-13 merge; a spinner before) while `store.member_lists[(guild, list_id)]` is absent. Key is filled only by GUILD_MEMBER_LIST_UPDATE (`store.rs member_list_update`, keyed by Discord's `id`), after op 37 (`backend.rs member_subscription`). If our computed `list_id_for` differs from Discord's id, the list is stored under another key and the spinner never ends.
+- Mitigation (`members.rs`): timer per channel in egui temp data (`member_list_wait`). >4 s: one automatic `subscribe_members`; >8 s: text 'No member list for this channel' + Retry link (re-sends subscribe, restarts timer). Timer resets when the panel was hidden >1.5 s. The wait itself draws upstream's `chat_placeholder::user_rows` stand-in rows (no spinner since the 2026-12-13 merge); the >8 s text and Retry draw under them.
 - Root cause (confirmed from logs): for threads/forum posts op 37 was sent with the thread id and Discord never replied with GUILD_MEMBER_LIST_UPDATE.
 - Fix: `Store::member_list_channel` maps a thread to its parent; used by `list_id_for` (parent permission_overwrites) and `subscribe_members` (parent channel id).
 - Diagnose from logs (never logs names), grep `op=member_list`:
@@ -107,10 +107,12 @@ Gotcha: egui 0.29.1 clamps a `ScrollArea` to its available rect and inherits the
 
 Log: `op=long_message_to_file len= limit= filename= channel=` (never the text).
 
+The composer's TextEdit also carries upstream's right-to-left selection: `rtl_selection` (`ui.painter().add(Shape::Noop)`) is added before `composer_scroll` so `paint_rtl_selection` fills a shape behind the text.
+
 Files: ui/chat.rs (composer + send branch), drafts.rs (name fn). Upstream merge risk: the composer TextEdit is now wrapped in a ScrollArea closure; upstream edits to that block will conflict.
 
 ## Install script and start minimized
-- `--minimized` (main.rs `start_minimized(args)`, handled in `RustCord::update` first frame once hwnd is known): hides to tray via `hide_to_tray` when `prefs.minimize_to_tray && tray_available()`, else `ViewportCommand::Minimized(true)`. Logs `op=start_minimized tray=<bool>`. `restart()` forwards args, so the flag survives a restart.
+- `--minimized` (main.rs `start_minimized(args)`, handled in `RustCord::update` first frame once hwnd is known, and `start_minimized` is also true for upstream's `autostart::started_minimized()` = `--start-minimized` in the Windows sign-in entry): hides to tray via `hide_to_tray` when `prefs.minimize_to_tray && tray_available()`, else `ViewportCommand::Minimized(true)`. Logs `op=start_minimized tray=<bool>`. `restart()` forwards args, so the flag survives a restart. `RustCord::show_window` is `pub(crate)` (overlay.rs calls it).
   - Bug: after `--minimized`, tray Open showed only a taskbar button, no window. Suspected root cause (eframe half confirmed in code: `eframe-0.29.1/src/native/epi_integration.rs:310` calls `set_visible(true)` after the first paint; the rest NOT confirmed at runtime): `update` ran `to_tray` on the first frame with hwnd known, but eframe creates the window invisible and shows it after that first paint; the later show/placement fought `to_tray`'s SW_HIDE + minimized placement, leaving window state out of sync with `window_hidden=true`, so `from_tray` SW_RESTORE gave a taskbar button only.
   - Fix (checked 2026-12-10 on the installed `af407b3` build: log `op=start_minimized tray=true frames=3`; a posted tray click took the main window from iconic at -32000,-32000 to 1936x1048 at -8,-8 and logged `op=show_window ... visible_before=true hidden_flag=true`; no screenshot, real tray click or real logon tested): `should_start_minimized_now(pending, hwnd, frames, windows)` waits `start_min_frames >= 3` after hwnd is known, so `to_tray` runs on a window eframe already shown (same as close-to-tray). Logs `op=start_minimized tray=<bool> frames=<n>` and, in `show_window`, `op=show_window hwnd= visible_before= hidden_flag=`. Check these lines first if it recurs. Lesson: never change window show state in the first frames of an eframe app.
   - Log file: `%APPDATA%\RustCord\RustCord\config\rustcord.log` (fresh each run; previous run in `rustcord-previous.log`), not under `%LOCALAPPDATA%`.
