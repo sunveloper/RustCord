@@ -4729,20 +4729,13 @@ impl eframe::App for RustCord {
                         let maximized = place.maximized && !self.start_minimized;
                         crate::window_place::apply(self.hwnd, &crate::window_place::Placement { maximized, ..*place });
                     }
-                    // Started minimized: shown cloaked, so that it is never
-                    // seen before it goes to the tray on the next frame (a
-                    // window eframe hasn't shown yet would be shown again).
+                    // Started minimized: the gate below needs a frame or two
+                    // more, once eframe has shown the window.
                     if self.start_minimized {
-                        crate::tray::cloak(self.hwnd, true);
                         ctx.request_repaint();
                     }
                 }
             }
-        } else if std::mem::take(&mut self.start_minimized) {
-            let to_tray = self.tray_available();
-            crate::tray::start_minimized(self.hwnd, to_tray, self.window_place.is_some_and(|p| p.maximized));
-            self.window_hidden = to_tray;
-            log::info!("window: started minimized, {}", if to_tray { "in the notification area" } else { "on the taskbar" });
         }
         // The provider player goes where the previous frame drew its box, now
         // that this frame is on screen (see `manage_players`).
