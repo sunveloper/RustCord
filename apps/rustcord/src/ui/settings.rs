@@ -796,6 +796,9 @@ impl RustCord {
                 self.save_prefs();
             }
         }
+        // "Share my activity" may have changed (or just become known): games
+        // and the detected one come or go with it (only sent when changed).
+        self.sync_rpc_presence();
     }
 
     /// "Play sticker animations" (0 always, 1 on interaction, 2 never), as
@@ -3859,6 +3862,13 @@ impl RustCord {
         divider(ui, t);
         subheading(ui, t, "Updates");
         let installed = self.updater.as_ref().is_some_and(|u| u.installs());
+        let Some(updater) = &mut self.updater else {
+            note(ui, t, "Updates are disabled in this build, so it doesn't update itself. New versions are on GitHub.");
+            if secondary_button(ui, t, "Open Releases").clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(crate::updater::RELEASES_PAGE));
+            }
+            return;
+        };
         if !installed {
             let why = if cfg!(windows) {
                 "This copy of RustCord wasn't installed with RustCordSetup, so it doesn't update itself. New versions are on GitHub."
@@ -3869,13 +3879,6 @@ impl RustCord {
             };
             note(ui, t, why);
         }
-        let Some(updater) = &mut self.updater else {
-            note(ui, t, "Updates are disabled in this build, so it doesn't update itself. New versions are on GitHub.");
-            if secondary_button(ui, t, "Open Releases").clicked() {
-                ui.ctx().open_url(egui::OpenUrl::new_tab(crate::updater::RELEASES_PAGE));
-            }
-            return;
-        };
         if installed {
             let desc = "New versions are downloaded in the background and installed for the next time RustCord starts. RustCord looks for them on GitHub a minute after it starts and every 6 hours.";
             if let Some(on) = toggle_row(ui, t, "Update automatically", desc, updater.enabled()) {
