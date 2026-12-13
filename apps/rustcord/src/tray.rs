@@ -18,7 +18,7 @@ use std::sync::mpsc::Receiver;
 pub enum TrayAction {
     Open,
     About,
-    /// "Check For Updates...": Settings → About, checking right away.
+    /// "Check For Updates...": Settings → About and a check when the self-updater is on, the releases page when it is off.
     CheckForUpdates,
     /// The call's items (Windows, while in a call).
     #[cfg(windows)]

@@ -678,6 +678,33 @@ mod start_minimized_gate_tests {
     }
 }
 
+/// Where the tray's "Check For Updates..." goes: with the self-updater on,
+/// Settings -> About and a check; with it off (this build) the releases page.
+#[derive(Debug, PartialEq)]
+enum UpdateAction {
+    Settings,
+    Releases,
+}
+
+fn update_action(has_updater: bool) -> UpdateAction {
+    if has_updater {
+        UpdateAction::Settings
+    } else {
+        UpdateAction::Releases
+    }
+}
+
+#[cfg(test)]
+mod update_target_tests {
+    use super::{update_action, UpdateAction};
+
+    #[test]
+    fn update_target_picks_releases_without_updater() {
+        assert_eq!(update_action(false), UpdateAction::Releases);
+        assert_eq!(update_action(true), UpdateAction::Settings);
+    }
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
@@ -1288,10 +1315,17 @@ impl RustCord {
                 }
                 TrayAction::CheckForUpdates => {
                     self.show_window(ctx);
-                    self.settings_tab = SettingsTab::About;
-                    self.settings_open = true;
-                    if let Some(u) = &self.updater {
-                        u.check_now();
+                    match update_action(self.updater.is_some()) {
+                        UpdateAction::Releases => {
+                            ctx.open_url(egui::OpenUrl::new_tab(crate::updater::LATEST_PAGE));
+                        }
+                        UpdateAction::Settings => {
+                            self.settings_tab = SettingsTab::About;
+                            self.settings_open = true;
+                            if let Some(u) = &self.updater {
+                                u.check_now();
+                            }
+                        }
                     }
                 }
                 #[cfg(windows)]
