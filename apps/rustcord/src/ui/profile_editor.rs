@@ -13,7 +13,7 @@
 use crate::app::{CaptchaPrompt, RustCord};
 use crate::backend::Command;
 use crate::captcha_view::Challenge;
-use crate::style::{icon, icon_font, overlay, Theme};
+use crate::style::{icon, icon_font, overlay, rgb, Theme};
 use discord::model::{AvatarDecoration, Collectibles, DisplayNameStyle, Id, Nameplate, PrimaryGuild, ProfileCollectible, ProfileEffectRef, ProfileMeta, User, UserProfile};
 use eframe::egui::{self, color_picker, pos2, vec2, Align2, Color32, FontId, Frame, Key, Margin, Order, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
 use serde_json::{json, Map, Value};
@@ -57,9 +57,9 @@ const BIO_PROMPTS: [&str; 10] = [
 #[derive(Clone, Debug, Default)]
 pub struct Picture {
     /// The `data:` URI Discord is sent.
-    data: Arc<str>,
+    pub(super) data: Arc<str>,
     /// Its name in egui's image cache, which the preview draws it by.
-    uri: String,
+    pub(super) uri: String,
     animated: bool,
 }
 
@@ -453,7 +453,7 @@ fn product_thumbnail(product: &Value) -> Option<String> {
 }
 
 /// Ask for an image file and keep it for the preview and the save.
-fn pick_picture(ctx: &egui::Context) -> Option<Picture> {
+pub(super) fn pick_picture(ctx: &egui::Context) -> Option<Picture> {
     let path = rfd::FileDialog::new().add_filter("Image", &["png", "jpg", "jpeg", "gif", "webp"]).pick_file()?;
     let bytes = std::fs::read(&path).ok()?;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png").to_ascii_lowercase();
@@ -502,10 +502,6 @@ fn plus(ui: &Ui, t: &Theme, at: egui::Pos2) {
     ui.painter().text(at, Align2::CENTER_CENTER, icon::ADD, icon_font(12.0), t.bg_primary);
 }
 
-fn rgb(c: u32) -> Color32 {
-    Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
-}
-
 fn number(c: Color32) -> u32 {
     (c.r() as u32) << 16 | (c.g() as u32) << 8 | c.b() as u32
 }
@@ -539,7 +535,8 @@ impl RustCord {
             return;
         }
         if self.profile_editor.unsaved() {
-            self.toast(crate::i18n::tr("Careful — you have unsaved changes!"), true);
+            // Discord's save bar shakes and turns red instead.
+            super::server_settings::nag_save_bar(&self.ctx);
             return;
         }
         let owned = self.profile_editor.owned.take();
@@ -741,7 +738,7 @@ impl RustCord {
         if self.profile_editor.failed {
             return;
         }
-        self.toast(crate::i18n::tr("Profile saved."), false);
+        // (No toast: the save bar going away says it, as on Discord.)
         // Fetched again once Discord has it, not when Save is pressed (an
         // earlier answer would hold the old pronouns and bio).
         if let Some(key) = self.profile_editor.key.take() {

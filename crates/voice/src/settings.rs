@@ -167,6 +167,22 @@ pub(crate) fn video_hardware_acceleration() -> bool {
     VIDEO_HARDWARE.load(Ordering::Acquire)
 }
 
+/// "Fix Frozen Fullscreen Games" (on unless turned off).
+static FULLSCREEN_FIX: AtomicBool = AtomicBool::new(true);
+
+/// "Fix Frozen Fullscreen Games" (Windows): while a share's picture is frozen because the
+/// game in it took exclusive fullscreen, which Windows can't capture on some PCs, the game's
+/// window is made one pixel taller so Windows captures it again. It gets its size back when
+/// the share ends or this is turned off. Off, such a game's stream stays frozen.
+pub fn set_fullscreen_fix(on: bool) {
+    FULLSCREEN_FIX.store(on, Ordering::Release);
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn fullscreen_fix() -> bool {
+    FULLSCREEN_FIX.load(Ordering::Acquire)
+}
+
 /// Cameras on macOS, which are experimental (off unless turned on).
 static MACOS_CAMERAS: AtomicBool = AtomicBool::new(false);
 
@@ -177,7 +193,7 @@ pub fn set_macos_cameras(on: bool) {
 }
 
 /// Whether cameras may be listed and opened on this system.
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub(crate) fn cameras_enabled() -> bool {
     !cfg!(target_os = "macos") || MACOS_CAMERAS.load(Ordering::Acquire)
 }

@@ -225,12 +225,24 @@ impl RustCord {
                 live.insert(u.uri.clone());
                 let path = match &u.data {
                     UploadData::Disk(p) => p.clone(),
-                    UploadData::Memory(bytes) => {
+                    UploadData::Memory(_) | UploadData::Temporary(_) => {
                         if let Some(p) = self.draft_sync.copies.get(&u.uri) {
                             p.clone()
                         } else {
+                            let bytes = match &u.data {
+                                UploadData::Memory(bytes) => Ok(bytes.to_vec()),
+                                UploadData::Temporary(t) => std::fs::read(t.path()),
+                                UploadData::Disk(_) => unreachable!(),
+                            };
+                            let bytes = match bytes {
+                                Ok(b) => b,
+                                Err(e) => {
+                                    log::error!("op=drafts_copy channel={ch} bytes={} error={e} action=file_not_kept", u.size);
+                                    continue;
+                                }
+                            };
                             let p = files_dir.join(format!("{}-{}-{}", ch.0, unique(), sanitize(&u.name)));
-                            let r = std::fs::create_dir_all(&files_dir).and_then(|_| std::fs::write(&p, bytes));
+                            let r = std::fs::create_dir_all(&files_dir).and_then(|_| std::fs::write(&p, &bytes));
                             if let Err(e) = r {
                                 log::error!("op=drafts_copy channel={ch} bytes={} error={e} action=file_not_kept", bytes.len());
                                 continue;
@@ -339,7 +351,7 @@ impl RustCord {
                 if ours {
                     self.draft_sync.copies.insert(uri.clone(), f.path.clone());
                 }
-                list.push(PendingUpload { name: f.name.clone(), data, size: f.size, is_image: f.is_image, uri });
+                list.push(PendingUpload { name: f.name.clone(), description: String::new(), spoiler: f.name.starts_with("SPOILER_"), data, size: f.size, is_image: f.is_image, uri });
             }
             files += list.len();
             if !list.is_empty() {
