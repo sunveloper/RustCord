@@ -22,7 +22,7 @@ use discord::settings_proto::{decode_frecency, FavoriteGif, Frecency};
 use eframe::egui::{
     self,
     load::{BytesPoll, ImageLoadResult, ImageLoader, ImagePoll, LoadError, SizeHint},
-    pos2, vec2, Align2, Color32, ColorImage, CursorIcon, FontId, Frame, Key, Order, Pos2, Rect, RichText, ScrollArea,
+    pos2, vec2, Align2, Color32, ColorImage, CursorIcon, FontId, Frame, Key, Order, Pos2, Rect, RichText,
     Sense, Stroke, TextEdit, Ui, UiBuilder,
 };
 use reqwest::Method;
@@ -352,7 +352,7 @@ fn section_grid<T>(
     jump: Option<usize>,
     mut cell: impl FnMut(&mut Ui, Rect, usize, usize),
 ) -> (usize, Option<u64>, Option<(usize, Rect)>) {
-    let mut area = ScrollArea::vertical().id_salt(id).auto_shrink([false, false]);
+    let mut area = crate::ui::scroll::vertical().id_salt(id).auto_shrink([false, false]);
     if let Some(top) = jump.and_then(|j| g.tops.get(j)) {
         area = area.vertical_scroll_offset(*top);
     }
@@ -423,7 +423,7 @@ fn rail<T>(ui: &mut Ui, t: &Theme, id: egui::Id, sections: &[Section<T>], active
     let follow = ui.ctx().data(|d| d.get_temp::<usize>(last_active)) != Some(active);
     ui.ctx().data_mut(|d| d.insert_temp(last_active, active));
     let shown: Vec<usize> = (0..sections.len()).filter(|i| !matches!(sections[*i].badge, Badge::None)).collect();
-    ScrollArea::vertical()
+    crate::ui::scroll::vertical()
         .id_salt(id)
         .auto_shrink([false, false])
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -883,7 +883,7 @@ fn tile_frame(ui: &Ui, rect: Rect, moving: &str, scrolling: bool, played: &mut V
 /// it. The hovered tile gets a star (favourite) when `favs` is loaded.
 #[allow(clippy::too_many_arguments)]
 fn masonry(ui: &mut Ui, t: &Theme, salt: &str, tiles: &[Tile], favs: Option<&Frecency>, autoplay: bool, action: &mut Option<GifAction>, played: &mut Vec<String>) {
-    ScrollArea::vertical().id_salt(("gif_grid", salt)).auto_shrink([false, false]).show(ui, |ui| {
+    crate::ui::scroll::vertical().id_salt(("gif_grid", salt)).auto_shrink([false, false]).show(ui, |ui| {
         let gap = 6.0;
         let col_w = ((ui.available_width() - gap) / 2.0).floor();
         let origin = ui.cursor().min;
@@ -960,7 +960,7 @@ fn paint_trending(p: &egui::Painter, c: Pos2, color: Color32) {
 /// each over a clip (`(still, clip)`) that plays like the grid's tiles.
 #[allow(clippy::too_many_arguments)]
 fn gif_home(ui: &mut Ui, t: &Theme, fav_bg: Option<(String, String)>, trending_bg: Option<(String, String)>, cats: &[(String, String)], autoplay: bool, action: &mut Option<GifAction>, played: &mut Vec<String>) {
-    ScrollArea::vertical().id_salt("gif_home").auto_shrink([false, false]).show(ui, |ui| {
+    crate::ui::scroll::vertical().id_salt("gif_home").auto_shrink([false, false]).show(ui, |ui| {
         let gap = 8.0;
         let w = ((ui.available_width() - gap) / 2.0).floor();
         let th = 110.0;
@@ -1040,6 +1040,9 @@ impl RustCord {
     /// the picker if that tab is already showing. `anchor`: the composer's
     /// top-right corner (the picker sits above it).
     pub fn toggle_expression(&mut self, channel: Id, tab: ExpressionTab, anchor: Pos2) {
+        // (Of two message boxes, the channel's and a thread's beside it, this is
+        // the one in use: the picker follows it.)
+        self.compose.composer_owner = Some(channel);
         install_posters(&self.ctx);
         match self.compose.expression.as_mut() {
             Some(p) if p.channel == channel && p.tab == tab => self.close_expression(),
@@ -1232,7 +1235,7 @@ impl RustCord {
         self.gif_search_tick();
         let Some(p) = self.compose.expression.as_ref() else { return };
         // Gone with its channel, or a reaction picker took over.
-        if self.current_channel != Some(p.channel) || self.emoji_picker.is_some() {
+        if (self.current_channel != Some(p.channel) && self.split_thread() != Some(p.channel)) || self.emoji_picker.is_some() {
             self.close_expression();
             return;
         }

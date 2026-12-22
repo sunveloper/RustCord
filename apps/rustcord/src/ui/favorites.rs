@@ -11,9 +11,13 @@ use crate::store::Store;
 use crate::style::{bold, bold_font, icon, icon_font, Theme};
 use discord::model::{channel_kind, Channel, Id};
 use discord::settings_proto::{Favorite, FavoriteCheck, FavoriteTarget, FAVORITES_CAP};
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Frame, Key, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Frame, Key, Margin, Pos2, Rect, RichText, Sense, Stroke, Ui};
 use reqwest::Method;
 use serde_json::json;
+
+/// Developer Mode in Discord's settings proto: appearance (13), field 2, a
+/// plain bool. (Field 9 is the debug section.)
+pub(super) const DEVELOPER_MODE: &[u64] = &[13, 2];
 
 /// Free accounts may keep this many favourites (categories don't count).
 pub const FREE_FAVORITES: usize = 3;
@@ -172,7 +176,7 @@ impl RustCord {
 
     /// Whether the account's Developer Mode is on (Discord's own setting).
     pub(crate) fn developer_mode(&self) -> bool {
-        self.account_proto.bool(&[9, 2]).unwrap_or(false)
+        self.account_proto.bool(DEVELOPER_MODE).unwrap_or(false)
     }
 
     // ---- the channel list -------------------------------------------------
@@ -916,7 +920,7 @@ impl RustCord {
                 });
             });
             ui.add_space(8.0);
-            ScrollArea::vertical().max_height(400.0).min_scrolled_height(400.0).auto_shrink([false, false]).show(ui, |ui| {
+            crate::ui::scroll::vertical().max_height(400.0).min_scrolled_height(400.0).auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 if items.is_empty() {
                     ui.add_space(12.0);
@@ -1011,7 +1015,7 @@ impl RustCord {
             }
             for r in self.store.relationships.values().filter(|r| r.kind == 1 && !with_dm.contains(&r.id)) {
                 if let Some(u) = self.store.users.get(&r.id).filter(|u| matches(u.display_name()) || matches(&u.username)) {
-                    out.push((Pick::User(u.id), u.display_name().to_string(), u.username.clone(), Some(u.avatar_or_default(64))));
+                    out.push((Pick::User(u.id), crate::streamer::name(u).into_owned(), crate::streamer::username(u).into_owned(), Some(u.avatar_or_default(64))));
                 }
             }
         }

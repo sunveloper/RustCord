@@ -8,7 +8,7 @@ use crate::i18n::{tr, trf};
 use crate::store::Store;
 use crate::style::{bold, icon, medium};
 use discord::model::{channel_kind, permissions::MANAGE_THREADS, Channel, Id, User};
-use eframe::egui::{self, pos2, vec2, Align2, Pos2, Rect, ScrollArea, Sense, TextEdit, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, Pos2, Rect, Sense, Ui};
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -318,7 +318,7 @@ impl RustCord {
                     };
                     field(ui, if post { "Post Title" } else { "Thread Name" });
                     let name =
-                        ui.add(TextEdit::singleline(&mut draft.name).id(egui::Id::new(("thread_name", id))).desired_width(f32::INFINITY).char_limit(100).margin(vec2(8.0, 6.0)));
+                        super::emoji_field(ui, &mut draft.name, false, |e| e.id(egui::Id::new(("thread_name", id))).desired_width(f32::INFINITY).char_limit(100).margin(vec2(8.0, 6.0)));
                     if std::mem::take(focus) {
                         name.request_focus();
                     }
@@ -335,7 +335,7 @@ impl RustCord {
                         if forum.available_tags.iter().any(|tag| manage || !tag.moderated) {
                             ui.add_space(12.0);
                             field(ui, "Tags");
-                            ScrollArea::vertical().max_height((ctx.screen_rect().height() - 420.0).clamp(64.0, 212.0)).show(ui, |ui| {
+                            crate::ui::scroll::vertical().max_height((ctx.screen_rect().height() - 420.0).clamp(64.0, 212.0)).show(ui, |ui| {
                                 super::forum::post_tags(ui, t, forum, manage, &mut draft.tags);
                             });
                         }
@@ -497,7 +497,7 @@ impl RustCord {
         }
         let height = super::dense(44.0);
         ui.spacing_mut().item_spacing.y = 0.0;
-        ScrollArea::vertical().id_salt(("thread_roster", id)).show_rows(ui, height, r.rows.len(), |ui, range| {
+        crate::ui::scroll::vertical().id_salt(("thread_roster", id)).show_rows(ui, height, r.rows.len(), |ui, range| {
             for row in &r.rows[range] {
                 let uid = match row {
                     RosterRow::Heading(title) => {

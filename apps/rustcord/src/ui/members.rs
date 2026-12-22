@@ -8,7 +8,7 @@ use crate::style::{bold, bold_font, icon, icon_font, rgb, POPOUT_SHADOW};
 use discord::http::SearchSort;
 use discord::model::{Channel, Id, Message, User};
 use eframe::egui::{
-    self, pos2, vec2, Align2, Color32, FontId, Frame, Margin, Order, Rect, RichText, ScrollArea, Sense, Stroke, Ui,
+    self, pos2, vec2, Align2, Color32, FontId, Frame, Margin, Order, Rect, RichText, Sense, Stroke, Ui,
 };
 
 /// The boost gem's pink (Discord's GUILD_BOOSTING_PINK).
@@ -31,9 +31,9 @@ impl RustCord {
         let name_color = |member_roles: &[Id]| -> Color32 {
             roles
                 .iter()
-                .filter(|r| r.color != 0 && member_roles.contains(&r.id))
+                .filter(|r| r.shown_color() != 0 && member_roles.contains(&r.id))
                 .max_by_key(|r| r.position)
-                .map(|r| rgb(r.color))
+                .map(|r| rgb(r.shown_color()))
                 // (Accessibility → Role Colours: only "in names" colours the list.)
                 .filter(|_| super::ROLE_COLORS.load(std::sync::atomic::Ordering::Relaxed) == 0)
                 .unwrap_or(t.interactive_normal)
@@ -78,7 +78,7 @@ impl RustCord {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
         }
         let mut retry = false;
-        ScrollArea::vertical().id_salt(("members", ch.0)).auto_shrink([false, false]).show(ui, |ui| {
+        crate::ui::scroll::vertical().id_salt(("members", ch.0)).auto_shrink([false, false]).show(ui, |ui| {
             // Discord: rows exactly 44 px apart, each group heading 20 px below.
             ui.spacing_mut().item_spacing.y = 0.0;
             let Some(list) = list else {
@@ -148,6 +148,8 @@ impl RustCord {
                         let plate_slot = ui.painter().add(egui::Shape::Noop);
                         if resp.hovered() {
                             ui.painter().rect_filled(inner, 6.0, t.bg_hover);
+                        }
+                        if super::pressed_with_mouse(&resp) {
                             self.profiles_wanted.borrow_mut().push((user.id, Some(gid)));
                         }
                         // Discord: an offline member's whole row (avatar, name, tags)
@@ -158,7 +160,7 @@ impl RustCord {
                             ui.multiply_opacity(0.3);
                         }
                         let av = Rect::from_center_size(pos2(inner.left() + 24.0, inner.center().y), vec2(32.0, 32.0));
-                        let name = nick.clone().unwrap_or_else(|| user.display_name().to_string());
+                        let name = nick.clone().unwrap_or_else(|| crate::streamer::name(user).into_owned());
                         paint_avatar(ui, av, Some(super::avatar_uri(user, 64, resp.hovered())), &name);
                         if let Some(deco) = super::decoration_uri(user, resp.hovered()) {
                             egui::Image::new(deco).paint_at(ui, av.expand(av.width() * 0.1));
@@ -175,7 +177,13 @@ impl RustCord {
                         let y = if sub.is_some() { inner.center().y - 8.0 } else { inner.center().y };
                         let galley = painter.layout_no_wrap(name, font, color);
                         let name_w = galley.size().x;
-                        painter.galley(pos2(av.right() + 12.0, y - galley.size().y / 2.0), galley, color);
+                        let name_pos = pos2(av.right() + 12.0, y - galley.size().y / 2.0);
+                        // A gradient role colour slides and glows while the row is hovered, as in Discord.
+                        let gradient = if super::ROLE_COLORS.load(std::sync::atomic::Ordering::Relaxed) == 0 { self.store.role_gradient(Some(gid), member_roles) } else { None };
+                        match gradient.and_then(|c| super::role_style::RoleGradient::new(c, t.light)) {
+                            Some(g) => super::role_style::paint(&painter, name_pos, &galley, g, resp.hovered(), resp.hovered()),
+                            None => painter.galley(name_pos, galley, color),
+                        }
                         if !dim {
                             let shapes = super::nameplate_shapes(ui, inner, 6.0, user, super::Plate::MemberList, resp.hovered(), false, Some(av.right() + 12.0 + name_w));
                             ui.painter().set(plate_slot, egui::Shape::Vec(shapes));
@@ -189,11 +197,13 @@ impl RustCord {
                         if let Some(right) = super::paint_bot_badge(&painter, x + 4.0, y, user, &t) {
                             x = right;
                         }
-                        if crowned == Some(user.id) {
+                        let staff = self.staff_tag(Some(gid), self.current_channel, user.id, member_roles);
+                        if staff.is_some() || crowned == Some(user.id) {
+                            let (label, badge_color) = staff.unwrap_or((crate::i18n::tr("Server Owner"), super::group_dm::CROWN));
                             let crown = Rect::from_min_size(pos2(x + 4.0, y - 7.0), vec2(14.0, 14.0));
-                            painter.text(crown.center(), Align2::CENTER_CENTER, icon::CROWN, icon_font(14.0), super::group_dm::CROWN);
+                            painter.text(crown.center(), Align2::CENTER_CENTER, icon::CROWN, icon_font(14.0), badge_color);
                             if ui.rect_contains_pointer(crown) {
-                                resp.clone().on_hover_text(crate::i18n::tr("Server Owner"));
+                                resp.clone().on_hover_text(label);
                             }
                             x = crown.right();
                         }
@@ -362,7 +372,7 @@ impl RustCord {
                             });
                         });
                         ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0_f32, t.border_subtle));
-                        ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                        crate::ui::scroll::vertical().max_height(420.0).show(ui, |ui| {
                             Frame::none().inner_margin(12.0).show(ui, |ui| {
                                 ui.set_width(416.0);
                                 if joined.is_empty() && others.is_empty() && older.is_empty() {
@@ -524,7 +534,7 @@ impl RustCord {
                             Some(Ok(list)) => {
                                 // (min_scrolled_height: the popout's own remembered
                                 // size must not keep a long list short.)
-                                let scrolled = ScrollArea::vertical().max_height(max_h).min_scrolled_height(max_h).show(ui, |ui| {
+                                let scrolled = crate::ui::scroll::vertical().max_height(max_h).min_scrolled_height(max_h).show(ui, |ui| {
                                     ui.add_space(8.0);
                                     for m in list {
                                         let card = ui
@@ -628,7 +638,7 @@ impl RustCord {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             let name_font = self.author_font(m, crate::style::medium(16.0));
-                            ui.label(RichText::new(self.author_name(m)).font(name_font).color(self.name_color(m)));
+                            self.name_label(ui, m, egui::Label::new(RichText::new(self.author_name(m)).font(name_font).color(self.name_color(m))), None);
                             if let Some((tag, badge)) = m.author.server_tag() {
                                 if let (Some(pos), Some(guild)) = (self.tag_chip(ui, &tag, badge), m.author.server_tag_guild()) {
                                     actions.push(super::chat::UiAction::OpenTag { guild, pos });
@@ -663,7 +673,7 @@ impl RustCord {
             let plain = |ui: &mut Ui, s: &str| {
                 ui.label(RichText::new(s).size(16.0).color(t.text_muted));
             };
-            ui.label(RichText::new(self.author_name(m)).font(self.author_font(m, crate::style::medium(16.0))).color(self.name_color(m)));
+            self.name_label(ui, m, egui::Label::new(RichText::new(self.author_name(m)).font(self.author_font(m, crate::style::medium(16.0))).color(self.name_color(m))), None);
             plain(ui, crate::i18n::tr(" pinned "));
             match m.message_reference.as_ref().and_then(|r| r.message_id) {
                 Some(pinned) => {
@@ -760,7 +770,7 @@ impl RustCord {
                         Frame::none().fill(t.bg_tertiary).rounding(3.0).inner_margin(Margin::symmetric(12.0, 10.0)).show(ui, |ui| {
                             ui.set_width(W - 32.0 - 24.0);
                             ui.spacing_mut().item_spacing = vec2(8.0, 3.0);
-                            ScrollArea::vertical().id_salt("pin_confirm_preview").max_height(240.0).show(ui, |ui| {
+                            crate::ui::scroll::vertical().id_salt("pin_confirm_preview").max_height(240.0).show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 self.message_card_body(ui, m, &mut actions);
                             });
@@ -911,7 +921,7 @@ impl RustCord {
         // The pager sits under the results (16 px above it, 4 px inside, 28 px buttons with 4 px round them).
         let pager_h = if pages > 1 { 16.0 + 8.0 + 36.0 } else { 0.0 };
         let list_h = (ui.available_height() - pager_h).max(0.0);
-        ScrollArea::vertical().id_salt(("search_results", sort as u8, offset)).max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+        crate::ui::scroll::vertical().id_salt(("search_results", sort as u8, offset)).max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
             Frame::none().inner_margin(12.0).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 // Discord's notice on the last page it can show.

@@ -19,9 +19,9 @@ No Electron, no browser engine: one small program that looks and feels like Disc
 
 [![Release](https://img.shields.io/github/v/release/VRonGitHub/RustCord?label=release&color=5865F2)](https://github.com/VRonGitHub/RustCord/releases)
 [![Downloads](https://img.shields.io/github/downloads/VRonGitHub/RustCord/total?color=3ba55c)](https://github.com/VRonGitHub/RustCord/releases)
-[![Stars](https://img.shields.io/github/stars/VRonGitHub/RustCord?color=f0b232)](https://github.com/VRonGitHub/RustCord/stargazers)
-![Rust](https://img.shields.io/badge/rust-1.98%2B-dea584?logo=rust)
-![UI](https://img.shields.io/badge/ui-egui%20%2F%20OpenGL-e67e22)
+[![Stars](https://img.shields.io/github/stars/VRonGitHub/RustCord?style=flat&logo=github&color=f0b232)](https://github.com/VRonGitHub/RustCord/stargazers)
+![Rust](https://img.shields.io/badge/rust-1.98%2B-e67e22?logo=rust)
+![UI](https://img.shields.io/badge/ui-egui%20%2F%20OpenGL-eb459e)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS%20(experimental)-0078d6)
 [![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial-ed4245)](LICENSE)
 
@@ -40,9 +40,10 @@ No Electron, no browser engine: one small program that looks and feels like Disc
 <a id="downloads"></a>
 ## 📦 Downloads
 
-Everything is on the [Releases](https://github.com/VRonGitHub/RustCord/releases) page.
-Only download RustCord from there. **RustCord has no official website yet:** sites that offer
-it, such as rustcord.net, are fakes, and that one spreads malware.
+Download RustCord from its website, **[rustcord.app](https://rustcord.app/download)**, or
+from the [Releases](https://github.com/VRonGitHub/RustCord/releases) page, which has every
+file and checksum. Only download it from those two: other sites that offer it, such as
+rustcord.net, are fakes, and that one spreads malware.
 
 Releases from 0.4.48 on can't be changed once published and come with GitHub's release
 attestation, so with the [GitHub CLI](https://cli.github.com) you can check that a file is
@@ -64,6 +65,7 @@ Windows 10 (1903 or newer) or Windows 11. No administrator rights needed.
 
 Download **`RustCordSetup-<version>.exe`** from
 [Releases](https://github.com/VRonGitHub/RustCord/releases/latest) and run it.
+On Windows on ARM, use **`RustCordSetup-<version>-arm64.exe`**.
 
 - The installer isn't code-signed, so SmartScreen may warn the first time: **More info → Run anyway**.
 - RustCord then keeps itself up to date (turn that off in **Settings → About**). Running a newer
@@ -103,7 +105,9 @@ sudo pacman -S webkit2gtk-4.1          # Arch
 
 Download **`RustCord-<version>-linux-x86_64.tar.gz`** from
 [Releases](https://github.com/VRonGitHub/RustCord/releases/latest), unpack it and run
-`install.sh`. It installs RustCord for your account only (no root) and adds it to your app menu:
+`install.sh`. On ARM64, download **`RustCord-<version>-linux-aarch64.tar.gz`** and use
+`aarch64` in place of `x86_64` below. The script installs RustCord for your account only
+(no root) and adds it to your app menu:
 
 ```sh
 tar -xzf RustCord-<version>-linux-x86_64.tar.gz
@@ -141,9 +145,13 @@ A copy from a package manager is updated by the package manager instead of by Ru
   sudo apt install gnome-keyring libpam-gnome-keyring
   ```
 
-- **What works:** chat, voice and video calls, Go Live and nearly everything else. Spell checking,
-  keybinds that work in other apps, the game overlay, the startup settings and video quests are
-  Windows-only for now. On a Wayland desktop RustCord runs through XWayland.
+- **What works:** chat, voice and video calls, Go Live and nearly everything else. Keybinds that
+  work in other apps, the startup settings and video quests are Windows-only for now. The game
+  overlay is new on Linux: it shows over games under X11 or XWayland while a compositor runs (turn
+  it on in **Settings → Game Overlay**). On a Wayland desktop RustCord runs through XWayland.
+- **Spell checking** uses the system's Hunspell dictionaries (for example `hunspell-fr`,
+  `hunspell-en_us`), found for your system language plus English; words added with "Add to
+  Dictionary" are kept in RustCord's config folder (`dictionary.txt`).
 - **The camera** (any Video4Linux webcam, `/dev/video*`) needs GStreamer's Good plugins:
 
   ```sh
@@ -207,9 +215,9 @@ xattr -dr com.apple.quarantine /Applications/RustCord.app
 - After an update macOS may ask whether RustCord can use its saved login in your Keychain:
   **Always Allow**. It asks for the microphone in your first call.
 - **What works:** chat, voice calls, Rich Presence and the unread badge on the Dock icon. Go Live
-  screen sharing, video attachments, desktop notifications and spell checking aren't on macOS
-  yet. The camera is experimental on macOS: turn it on in **Settings → Experimental → Cameras on
-  macOS** (macOS asks for camera access the first time).
+  screen sharing, video attachments and desktop notifications aren't on macOS yet. The camera is experimental on macOS: turn it on in **Settings → Experimental → Cameras on
+  macOS** (macOS asks for camera access the first time). The game overlay is new on macOS: turn it
+  on in **Settings → Game Overlay**.
 - macOS support is still new, so please [report problems](https://github.com/VRonGitHub/RustCord/issues).
 
 <a id="highlights"></a>
@@ -436,7 +444,8 @@ Still stuck? [Report it](https://github.com/VRonGitHub/RustCord/issues/new?templ
 - Discord markdown: bold, italics, underline, strike, spoilers, quotes, lists, headings, subtext,
   masked links, mentions, custom emoji, `<t:…>` timestamps, and code blocks highlighted in
   Discord's colours (Rust, JS/TS, Python, the C family, Lua, shell, SQL, JSON/YAML/TOML, CSS, diff, HTML)
-- Images, files, embeds, stickers, forwarded messages, polls, and an audio player for attachments
+- Images, files, embeds, stickers, forwarded messages, polls, and an audio player for attachments;
+  Spotify links drawn as Spotify's player, which only loads when you press play
 - Emoji (Twemoji, jumbo emoji), reactions, and emoji, GIF and sticker pickers
 - Uploads by button, drag and drop or paste (screenshots, copied pictures and files); pasted text
   too long for one message goes as message.txt
@@ -447,6 +456,8 @@ Still stuck? [Report it](https://github.com/VRonGitHub/RustCord/issues/new?templ
 - Search with Discord's Filters window, sort, history and DM search; keyboard navigation of
   messages (Tab in the message box) and Discord's shortcuts (Ctrl + / lists them)
 - Forum channels, threads and the Threads list
+- Slash commands as in Discord: each app's commands as you type `/`, options as pills with member,
+  role and channel pickers, a bot's own suggestions, and Discord's checks before sending
 
 </details>
 
@@ -454,7 +465,8 @@ Still stuck? [Report it](https://github.com/VRonGitHub/RustCord/issues/new?templ
 <summary><b>🏠 Servers, DMs and friends</b></summary>
 
 - Servers with folders, categories and per-channel permission checks, so hidden channels stay hidden
-- Favorites, Stage channels, Discover, Events, Server and Channel Settings, Mod View, onboarding,
+- Favorites, Stage channels, Discover, Events, Server and Channel Settings (with Discord's Server
+  Profile page: traits, games and the server's card as it will look), Mod View, onboarding,
   membership applications, and apps: the App Directory and apps' commands in message and user menus
 - Several accounts: Switch Accounts in the account menu
 - DMs and group DMs, unread state and mention badges synced with Discord
@@ -471,6 +483,12 @@ Still stuck? [Report it](https://github.com/VRonGitHub/RustCord/issues/new?templ
 
 - Voice channels and calls: mute, deafen, devices, volumes, Voice Isolation (noise suppression),
   echo cancellation (WebRTC's AEC3), ping stats and automatic rejoin
+- Pop a server call out into a window of its own, as in Discord's desktop app: streams keep
+  playing there while the main window is minimized or in the tray
+- Calls start in the voice region closest to you: RustCord measures the regions as Discord's
+  desktop app does (Discord in a browser can't), and streams follow the channel's Region Override.
+  Voice playback adapts its delay to a jittery connection and rebuilds lost packets from the
+  next one when the sender includes a copy (Opus FEC)
 - Per-person volume (0–200 %) and local mute, plus server mute, deafen and disconnect with permissions
 - Camera video in calls
 - Go Live: share a screen or window at 720p, 1080p, 1440p or source quality, at 15, 30 or 60 fps
@@ -482,8 +500,12 @@ Still stuck? [Report it](https://github.com/VRonGitHub/RustCord/issues/new?templ
   RustCord makes the game's window one pixel taller while you stream it (Voice & Video → Fix Frozen
   Fullscreen Games)
 - Soundboard: every server's sounds and Discord's, and you hear the ones others play
-- Push to Talk, and Toggle Mute / Toggle Deafen keybinds that work in any app, also on Mouse 4,
-  Mouse 5 or the middle button; an in-game voice overlay (both Windows)
+- Push to Talk (with Discord's sounds), and Toggle Mute / Toggle Deafen / Toggle Screen Share /
+  Toggle Streamer Mode keybinds that work in any app, also on Mouse 4, Mouse 5 or the middle
+  button (Windows)
+- A game overlay like Discord's desktop app's: voice, chat, notifications and quick actions over
+  your game, in see-through windows of RustCord's own, nothing added to the game (Windows; new on
+  Linux and macOS)
 - End-to-end encrypted calls (Discord's DAVE protocol)
 
 </details>
@@ -492,10 +514,16 @@ Still stuck? [Report it](https://github.com/VRonGitHub/RustCord/issues/new?templ
 <summary><b>👤 Profiles and presence</b></summary>
 
 - Profile cards and full profiles: banners, badges, pronouns, bios, roles, mutual friends and servers, connections
-- Names in role colours, role icons, server tags, avatar decorations, nameplates
+- Names in role colours (gradient and holographic ones too), role icons, server tags, avatar
+  decorations, nameplates
 - Statuses, custom statuses and activities; set your own from the account menu
 - Rich Presence: games that support Discord's RPC show up as your activity
 - Spotify: see what friends are playing, a Spotify controller and Listen Along
+- SoundCloud: the song a SoundCloud tab plays shows as your activity, with its cover and a
+  Listen on SoundCloud button, like Spotify's (Windows, Linux and macOS; Settings → Activity
+  Privacy)
+- Streamer Mode as in Discord: names cut to their first letter, personal information hidden,
+  and on by itself while OBS, XSplit and the like run
 - Profile editor for your main and server profiles (Settings → Profiles); Settings → Account →
   Account Standing; Settings → Nitro
 
@@ -509,10 +537,12 @@ Still stuck? [Report it](https://github.com/VRonGitHub/RustCord/issues/new?templ
 - UI Themes (Settings → Appearance): Classic, Discord's look; macOS, with a see-through window
   (Windows 11), a Dock-like server list and rounder controls; or Horizontal, with the server list
   along the top, so the channels and chat get the full width
-- Discord's font (gg sans), icons and layout sizes, including a resizable sidebar
+- Discord's font (gg sans, downloaded from Discord at the first start), icons and layout sizes, including a resizable sidebar
 - RustCord's menus and settings in all 32 of Discord's languages, following your account's
   language (Settings → Language & Time)
 - Vencord and BetterDiscord themes, a themes folder and wallpapers through [Rencord](#rencord)
+- High Performance Mode (Settings → Process Viewer) stops animations and moving pictures, for
+  slower PCs
 
 </details>
 
@@ -544,6 +574,7 @@ native hooks at the same points instead, and popular plugins are ported to them 
 | ReadAllNotificationsButton | ReadAllNotificationsButton | "Read All" under Home marks every server as read. |
 | ShowMeYourName | ShowMeYourName | Usernames beside (or instead of) nicknames in chat. |
 | TypingIndicator | TypingIndicator | Dots after a channel's name while someone types in it; who, in the tooltip. |
+| TypingTweaks | TypingTweaks | Avatars and role colours in the “… is typing…” line above the message box, and who is typing when several people are. |
 | CallTimer | CallTimer | "Connected for 1:02:03" in the Voice Connected panel. |
 | Dock | (none) | The server list magnifies under the pointer like macOS's Dock, in any UI theme (the macOS UI theme has it on already). |
 | AlwaysTrust | AlwaysTrust | Links to other sites open without the "Leaving RustCord" prompt. Off unless you switch it on. |
@@ -556,17 +587,81 @@ native hooks at the same points instead, and popular plugins are ported to them 
 | ShowHiddenChannels | ShowHiddenChannels | Channels you can't see stay in the channel list with a lock; opening one shows a lock screen. Only what Discord already sent is used, nothing is fetched. |
 | FakeNitro | FakeNitro | Server emoji and stickers you can't use go out as links to their pictures (animated stickers as a GIF made on your PC; Lottie ones can't be faked), and such links are drawn as the real thing. Every Go Live resolution and frame rate can be picked; Discord still sets the bitrate. Others see links. |
 | CompressToFit | (none) | A file over your upload limit (10 MB without Nitro, more with Nitro or in a boosted server) is compressed on your PC to fit before it is sent, with a Cancel button: still pictures become JPEGs (transparent parts turn white) and, on Windows, videos become MP4s through Windows' own codecs. The file on disk stays as it is. |
+| OpenInApp | OpenInApp | Spotify, Steam and TIDAL links open in their apps when those are installed, each with its own switch. A middle click still opens the browser. |
+| StaffTag | (none) | A crown beside the names of a server's owner, administrators and moderators, and of a thread's or group's owner, in their role's colour; which, in the tooltip. |
+| ServerDetails | (none) | A server's owner, age, when you joined, its channels, roles, boosts and language in its server-list tooltip. Only what Discord already sent is used. |
+| ViewProfilePicture | (none) | Buttons in a profile's banner open the avatar and the banner at full size. |
+| CharacterCounter | CharacterCounter | Your message's length and Discord's limit (2,000, or 4,000 with Nitro) above the message box, coloured as you get close. |
+| CopyFileContents | CopyFileContents | A button on text file previews copies the file's contents (the first 50 KB of a bigger one). |
+| FriendsSince | FriendsSince | When you became friends, in a friend's small profile and beside their DM too. |
+| ImageFilename | ImageFilename | A picture's file name (or its whole address) when you hover over it. |
+| RelationshipNotifier | RelationshipNotifier | A notice when a friend, a friend request, a group or a server is gone, also for what went while RustCord was closed. The list it compares with stays on your PC, beside RustCord's other cached account data. |
+| ReplyTimestamp | ReplyTimestamp | When the message someone replied to was sent, in the line above the reply. |
+| ServerListIndicators | ServerListIndicators | How many friends are online, or how many servers you're in, under Home. |
+| ShowTimeoutDuration | ShowTimeoutDuration | A clock beside the name of someone in a timeout, with how long it still lasts. |
+| VoiceChatDoubleClick | VoiceChatDoubleClick | Voice channels in the channel list are joined with a double click, so a stray click doesn't connect you. |
 
-Plugins are switched on and configured in **⚙ → Rencord Plugins**, which has a search box.
+Plugins are switched on and configured in **⚙ → Rencord Plugins**. It shows a box for each kind
+of plugin (Messages, Appearance, Servers & Channels, Friends & Profiles, Voice & Video, Media,
+Privacy & Safety, Utility, and Your Plugins); a box opens its plugins as tiles, and a tile opens
+the plugin's settings. The search box looks through every plugin and its settings at once.
 MessageLogger and ClearURLs start on; the rest start off. A plugin that crashes is turned off
 instead of taking RustCord down.
+
+#### External WebAssembly plugins
+
+Put a folder containing `manifest.json` and `plugin.wasm` under `plugins/` next to
+`rencord.json`. The original WASM plugin contribution is by ZroIsHere. Open
+**Rencord Plugins → Your Plugins** and choose **Reload** to rescan. Reload
+turns off all external plugins, as do logout, switching accounts and restarting.
+Discovery reads only manifests. **Enable** shows the module's SHA-256. Compare
+it with a trusted copy before confirming. Confirmation checks the bytes again.
+The running copy stays in memory until disabled or reloaded. Files are never
+watched, unpacked or automatically updated.
+
+**Only enable trusted code.** Plugins can read and rewrite text before sending
+or editing it, including DMs. A plugin can remember private text and insert it
+into a later message. There are no imports, WASI, start functions, host actions,
+incoming events, attachments or account data in the API.
+
+Version 1 uses a manifest such as `{"api_version":1,"id":"example"}`. Use only
+these two fields. IDs are 1–48 lowercase ASCII letters, digits, underscores or
+hyphens. Duplicate IDs are skipped. Plugins run in ID order after built-ins.
+Export one wasm32 memory named `memory` and at least one of `before_send` and
+`before_edit`. Both receive the byte count as i32. Reserve the first 16 KiB of
+memory for raw UTF-8 input at offset zero, without a terminator. Return i64
+zero to leave it alone, or `(offset << 32) | byte_count` for replacement UTF-8.
+For example, this module replaces the first ASCII lowercase a at the start of
+a message with an uppercase A. Compile the WAT to a binary before installing.
+
+```wat
+(module
+  (memory (export "memory") 1)
+  (func (export "before_send") (param $len i32) (result i64)
+    (if (i32.eq (i32.load8_u (i32.const 0)) (i32.const 97))
+      (then (i32.store8 (i32.const 0) (i32.const 65))
+            (return (i64.extend_i32_u (local.get $len)))))
+    (i64.const 0)))
+```
+
+The scan accepts up to 64 directory entries, 64 KiB per manifest and 1 MiB
+per module. Four guests can run, each with 16 MiB linear memory, one table
+of up to 4,096 elements, 128 call levels and 100,000 fuel per call. The host
+applies wasmi strict limits and caps types at 1,024, functions at 2,048, globals
+at 256, exports at 64, data and element segments at 128 each, locals at 16,384
+total and each function body at 64 KiB. Empty inputs and inputs above 16 KiB
+are skipped. Output must fit 16 KiB and 2,000 UTF-16 units and contain
+non-whitespace text. Bad results and traps leave the previous text intact.
+Three failures disable the plugin.
 
 **Themes:** ⚙ → **Themes** takes a Vencord/BetterDiscord theme URL or a local `.css` file, plus
 QuickCSS, and lists the `.css` files in RustCord's themes folder (Open Themes Folder, Add a Theme
 File…, or drop one onto the page), one switched on at a time. Rencord follows a theme's `@import`s
 (https only), resolves its CSS variables (ClearVision's and CSS's relative colours too) and maps
 its colours onto RustCord. A wallpaper the theme names (`--background-image`, https only) shows
-behind see-through panels, with a Transparency slider. The font a theme names (`font-family` on
+behind see-through panels, with a Transparency slider. A theme made for a see-through window
+(Discord Mica and others that clear the page's background) gets one with Windows 11's Mica behind
+its panels; elsewhere its see-through colours lie over the base theme's. The font a theme names (`font-family` on
 `*`, `body` or `:root`, or `--font-primary` / `--font-code`) is used when it's installed on the
 PC; layout rules don't carry over.
 
@@ -634,7 +729,17 @@ hover bar with `hover_bar`), `start` and `stop`. Settings are declared with
 <details>
 <summary><b>Everything RustCord connects to</b></summary>
 
-- discord.com and Discord's CDN
+- discord.com and Discord's CDN. The API, gateway and image downloads use proxy
+  environment variables and can use a manual proxy set in Windows or macOS.
+  With no proxy set they connect directly. Automatic proxy scripts and discovery
+  aren't supported by these connections. Windows bypass rules have limited
+  support (no `<local>`), and the API and gateway ignore the macOS bypass list.
+  The login browser uses its own system settings, so its route may differ.
+  Voice sockets and UDP traffic connect directly.
+- Discord's voice latency test, as Discord's desktop app runs it: 1–31 s after RustCord connects
+  and every 6 hours, it asks latency.discord.media for the nearest voice regions and pings the
+  test servers listed there (a few dozen small UDP packets), so calls start in the region that
+  answers fastest. No token or account data goes with it
 - jsDelivr, for the Twemoji images (it sees your IP address and which emoji are drawn)
 - the hosts of images, link previews and media players in messages (YouTube, Spotify, Twitch,
   Tenor and so on), as Discord's own client does, and hCaptcha or Cloudflare Turnstile
@@ -642,6 +747,12 @@ hover bar with `hover_bar`), `start` and `stop`. Settings are declared with
 - any theme URL you enter, and the stylesheets (`@import`) and wallpaper a theme names (https only)
 - Spotify's Web API, for the Spotify controller and Listen Along, with the Spotify token
   Discord keeps for your connected account
+- SoundCloud (soundcloud.com and api-v2.soundcloud.com), for the SoundCloud status (on by
+  default; Settings → Activity Privacy), **only while** a SoundCloud tab plays: RustCord reads
+  the public client ID from SoundCloud's home page, then searches for that tab's song (its
+  title and artist) to find its page and cover. A song is searched for only when its tab's
+  title or address shows it's SoundCloud's, so songs from other sites are never sent. No
+  account data goes with it
 - the RustCord registry, **only if you turn on** Settings → Data & Privacy → **Show that I use
   RustCord** (off by default). RustCord then says hello every few minutes with a SHA-256 of
   your user ID, which is what the RustCord badge is made from, and asks about the profiles you
@@ -702,7 +813,7 @@ rustcord-uninstall.exe /S [--delete-data]
 | `crates/discord` | Discord's data models, REST client with rate-limit pacing, gateway |
 | `crates/voice` | Voice calls, camera and Go Live, with end-to-end encryption |
 | `crates/rencord` | Plugin API, built-in plugins and the theme translator |
-| `crates/vendor` | egui's window loop, renderer and text engine, patched so text looks as it does in Chrome and a frame that changes nothing isn't drawn |
+| `crates/vendor` | egui's window loop, renderer and text engine, patched so text looks as it does in Chrome and a frame that changes nothing isn't drawn, and cpal (microphone and speakers) with a fix for virtual microphones |
 | `server` | The optional registry behind the RustCord badge (a Cloudflare Worker) |
 
 <a id="faq"></a>
@@ -731,8 +842,8 @@ ever sees it.
 <summary><b>Does it run on macOS or Linux?</b></summary>
 
 Both, as experimental builds (see [Downloads](#downloads)), macOS on Apple Silicon and Intel.
-Everything but, on macOS, Go Live screen sharing, video attachments, desktop notifications and
-spell checking for now. On macOS the camera can be tried as an experiment (Settings → Experimental
+Everything but, on macOS, Go Live screen sharing, video attachments and desktop notifications for
+now. On macOS the camera can be tried as an experiment (Settings → Experimental
 → Cameras on macOS).
 
 </details>
@@ -772,7 +883,8 @@ cargo test --workspace
 cargo clippy --workspace
 ```
 
-By contributing you agree that your contribution is released under the project's licence.
+By contributing you agree that your contribution is released under the project's licence, and that it
+may move to GPL-3.0 with RustCord (see [CONTRIBUTING.md](CONTRIBUTING.md#licence)).
 
 Found a security problem? Please [report it privately](https://github.com/VRonGitHub/RustCord/security/advisories/new)
 instead of opening an issue (see [SECURITY.md](SECURITY.md)).

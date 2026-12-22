@@ -11,7 +11,8 @@ use crate::app::RustCord;
 use crate::i18n::{tr, trf};
 use crate::style::{icon, icon_font, Theme};
 use discord::model::{Attachment, Message};
-use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Galley, Order, Pos2, Rect, Rounding, ScrollArea, Sense, Stroke, TextEdit, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Galley, Order, Pos2, Rect, Rounding, Sense, Stroke, TextEdit, Ui};
+use egui::text_selection::{CursorRange, TextCursorState};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -81,6 +82,8 @@ pub struct TextPreviews {
     /// Laid-out text by (url, what's shown, language, wrap width, colour):
     /// highlighting and layout happen once, not every frame.
     galleys: RefCell<HashMap<(String, u8, String, u32, [u8; 4]), Arc<Galley>>>,
+    /// egui's font atlas the layouts were made in (see `text_preview_galley`).
+    atlas: RefCell<std::sync::Weak<egui::mutex::Mutex<egui::epaint::TextureAtlas>>>,
     /// The file open in "View whole file": its attachment and how it shows.
     full: Option<(Attachment, View)>,
 }
@@ -205,10 +208,17 @@ fn footer_icon(ui: &mut Ui, t: &Theme, id: egui::Id, at: Pos2, kind: &str, tip: 
     let rect = Rect::from_center_size(at, vec2(18.0, 18.0));
     let r = ui.interact(rect, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
     let color = if r.hovered() { t.interactive_hover } else { t.interactive_normal };
-    if kind == "more" {
-        ui.painter().text(at, Align2::CENTER_CENTER, icon::MORE, icon_font(18.0), color);
-    } else {
-        paint_glyph(ui, at, kind, color);
+    let glyph = match kind {
+        "more" => Some((icon::MORE, 18.0)),
+        "copy" => Some((icon::COPY, 16.0)),
+        "check" => Some((icon::CHECK, 16.0)),
+        _ => None,
+    };
+    match glyph {
+        Some((glyph, size)) => {
+            ui.painter().text(at, Align2::CENTER_CENTER, glyph, icon_font(size), color);
+        }
+        None => paint_glyph(ui, at, kind, color),
     }
     r.on_hover_text(tip)
 }
@@ -278,7 +288,7 @@ impl RustCord {
             }
             Some((text, left)) if markdown => {
                 let (head, notice) = shown(text, *left, lines, limit, view.expanded);
-                let out = ScrollArea::vertical().id_salt(("text_preview_md", a.id)).max_height(code_rect.height() - 8.0).auto_shrink([false, true]).show(&mut child, |ui| {
+                let out = crate::ui::scroll::vertical().id_salt(("text_preview_md", a.id)).max_height(code_rect.height() - 8.0).auto_shrink([false, true]).show(&mut child, |ui| {
                     ui.set_width(inner_w);
                     self.render_markdown_sized(ui, &Message::default(), &head, 14.0, t.text_normal, actions);
                     if !notice.trim().is_empty() {
@@ -293,10 +303,10 @@ impl RustCord {
             }
             Some(_) => {
                 let galley = galley.clone().expect("laid out above");
-                let scroll = if view.wrap { ScrollArea::vertical() } else { ScrollArea::both() };
+                let scroll = if view.wrap { crate::ui::scroll::vertical() } else { crate::ui::scroll::both() };
                 scroll.id_salt(("text_preview", a.id)).max_height(code_rect.height() - 8.0).auto_shrink([false, true]).show(&mut child, |ui| {
-                    let (r, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
-                    ui.painter().galley(r.min, galley, t.syntax.code);
+                    let file = ready.as_ref().map_or("", |(text, _)| text.as_ref());
+                    selectable_text(ui, view_id.with("text"), galley, file, t);
                 });
             }
         }
@@ -332,7 +342,25 @@ impl RustCord {
         let full = ready.as_ref().map(|_| footer_icon(ui, t, view_id.with("full"), full_c, "full", tr("View whole file")));
         let lang_c = pos2(if full.is_some() { full_c.x - 34.0 } else { full_c.x }, cy);
         let lang = footer_icon(ui, t, view_id.with("lang"), lang_c, "code", tr("Change language"));
-        let name_w = (lang_c.x - 9.0 - 16.0 - x).max(40.0);
+        // Rencord's CopyFileContents, left of those.
+        let copy = self.rencord.enabled(rencord::plugins::vencord_ui::COPY_FILE_CONTENTS_ID).and(ready.as_ref());
+        let copy_c = pos2(lang_c.x - 34.0, cy);
+        if let Some((text, left)) = copy {
+            let copied_id = view_id.with("copied_at");
+            let now = ui.input(|i| i.time);
+            let copied = ui.ctx().data(|d| d.get_temp::<f64>(copied_id)).is_some_and(|at| now - at < 2.0);
+            let tip = match (copied, *left) {
+                (true, _) => tr("Copied!"),
+                (false, 0) => tr("Copy file contents"),
+                (false, _) => tr("Copy the first 50 KB"),
+            };
+            if footer_icon(ui, t, view_id.with("copy"), copy_c, if copied { "check" } else { "copy" }, tip).clicked() {
+                ui.ctx().copy_text(text.to_string());
+                ui.ctx().data_mut(|d| d.insert_temp(copied_id, now));
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs(2));
+            }
+        }
+        let name_w = (if copy.is_some() { copy_c.x } else { lang_c.x } - 9.0 - 16.0 - x).max(40.0);
         let name = ui.painter().layout(a.filename.clone(), FontId::proportional(14.0), t.text_normal, f32::INFINITY);
         let name = if name.size().x > name_w {
             let mut job = egui::text::LayoutJob::simple_singleline(a.filename.clone(), FontId::proportional(14.0), t.text_normal);
@@ -376,6 +404,15 @@ impl RustCord {
     }
 
     fn text_preview_galley(&self, ui: &Ui, url: &str, mode: u8, lang: &str, text: &str, wrap: Option<f32>) -> Arc<Galley> {
+        // A layout points at its glyphs in egui's font atlas. egui starts a new
+        // atlas when the old one fills up (or the screen's scale changes), and
+        // the layouts kept here then drew bits of other glyphs: garbled text.
+        // (The Weak keeps the old atlas's address from being reused.)
+        let atlas = ui.fonts(|f| f.texture_atlas());
+        if !std::ptr::eq(self.text_previews.atlas.borrow().as_ptr(), Arc::as_ptr(&atlas)) {
+            self.text_previews.galleys.borrow_mut().clear();
+            *self.text_previews.atlas.borrow_mut() = Arc::downgrade(&atlas);
+        }
         let key = (url.to_string(), mode, lang.to_string(), wrap.map_or(u32::MAX, f32::to_bits), self.theme.syntax.code.to_array());
         if let Some(g) = self.text_previews.galleys.borrow().get(&key) {
             return g.clone();
@@ -398,6 +435,8 @@ impl RustCord {
 
     pub(super) fn open_text_preview(&mut self, a: Attachment, view: View) {
         self.text_previews.touch(&a.url);
+        // (Out of the message box: the window's text takes the keys.)
+        self.ctx.memory_mut(|m| m.request_focus(full_text_id(a.id)));
         self.text_previews.full = Some((a, view));
     }
 
@@ -426,7 +465,7 @@ impl RustCord {
                     ui.set_width(size.x - 48.0);
                     ui.set_height(body_h);
                     let markdown = view.markdown && is_markdown(&view.lang);
-                    let scroll = if view.wrap || markdown { ScrollArea::vertical() } else { ScrollArea::both() };
+                    let scroll = if view.wrap || markdown { crate::ui::scroll::vertical() } else { crate::ui::scroll::both() };
                     scroll.id_salt(("text_preview_full", a.id)).auto_shrink([false, false]).show(ui, |ui| {
                         if markdown {
                             self.render_markdown_sized(ui, &Message::default(), &text, 14.0, t.text_normal, &mut actions);
@@ -436,8 +475,12 @@ impl RustCord {
                         } else {
                             let full = format!("{text}{notice}");
                             let galley = self.text_preview_galley(ui, &a.url, 2, &view.lang, &full, view.wrap.then_some(size.x - 64.0));
-                            let (r, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
-                            ui.painter().galley(r.min, galley, t.syntax.code);
+                            let id = full_text_id(a.id);
+                            // (Ctrl+A works right away, and after a click beside the text.)
+                            if ui.memory(|m| m.focused().is_none()) {
+                                ui.memory_mut(|m| m.request_focus(id));
+                            }
+                            selectable_text(ui, id, galley, &text, &t);
                         }
                     });
                 });
@@ -486,6 +529,70 @@ impl RustCord {
     }
 }
 
+/// The whole file's text in the "View whole file" window.
+fn full_text_id(attachment: discord::model::Id) -> egui::Id {
+    egui::Id::new(("text_preview_full_text", attachment))
+}
+
+/// A file's laid-out text, selected and copied as in a browser: by dragging,
+/// a double or triple click, Ctrl+A and Ctrl+C. What follows `file` in the
+/// layout ("... (3 KB left)") isn't part of a copy.
+fn selectable_text(ui: &mut Ui, id: egui::Id, galley: Arc<Galley>, file: &str, t: &Theme) {
+    let (_, rect) = ui.allocate_space(galley.size());
+    let resp = ui.interact(rect, id, Sense::click_and_drag()).on_hover_cursor(CursorIcon::Text);
+    let mut selection: TextCursorState = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+    if resp.is_pointer_button_down_on() {
+        resp.request_focus();
+    } else if resp.clicked_elsewhere() {
+        resp.surrender_focus();
+        selection = TextCursorState::default();
+    }
+    if let Some(at) = resp.interact_pointer_pos().filter(|_| !resp.secondary_clicked()) {
+        selection.pointer_interaction(ui, &resp, galley.cursor_from_pos(at - rect.min), &galley, resp.dragged());
+    }
+    if resp.has_focus() {
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::A)) {
+            selection.set_range(Some(CursorRange::select_all(&galley)));
+        }
+        if let Some(range) = selection.range(&galley).filter(|r| !r.is_empty()) {
+            let copied = ui.input_mut(|i| {
+                let events = i.events.len();
+                i.events.retain(|e| !matches!(e, egui::Event::Copy));
+                i.events.len() != events
+            });
+            if copied {
+                ui.ctx().copy_text(copied_text(file, range.as_sorted_char_range()));
+            }
+        }
+    }
+    if let Some(range) = selection.range(&galley).filter(|r| !r.is_empty()) {
+        paint_selection(ui, rect.min, &galley, &range);
+    }
+    ui.data_mut(|d| if selection.is_empty() { d.remove::<TextCursorState>(id) } else { d.insert_temp(id, selection) });
+    ui.painter().galley(rect.min, galley, t.syntax.code);
+}
+
+/// The selected characters of a preview that are the file's own.
+fn copied_text(file: &str, chars: std::ops::Range<usize>) -> String {
+    file.chars().skip(chars.start).take(chars.len()).collect()
+}
+
+/// The selection's rows, behind the text. (egui's own colours a copy of the
+/// whole layout, every frame.)
+fn paint_selection(ui: &Ui, at: Pos2, galley: &Galley, range: &CursorRange) {
+    let [from, to] = range.sorted_cursors().map(|c| c.rcursor);
+    let (color, clip) = (ui.visuals().selection.bg_fill, ui.clip_rect());
+    for (n, row) in galley.rows.iter().enumerate().take(to.row + 1).skip(from.row) {
+        let left = if n == from.row { row.x_offset(from.column) } else { row.rect.left() };
+        // (A selected line break shows as a sliver past the row's end.)
+        let right = if n == to.row { row.x_offset(to.column) } else { row.rect.right() + if row.ends_with_newline { row.height() / 2.0 } else { 0.0 } };
+        let rect = Rect::from_min_max(pos2(left, row.min_y()), pos2(right, row.max_y())).translate(at.to_vec2());
+        if rect.intersects(clip) {
+            ui.painter().rect_filled(rect, 0.0, color);
+        }
+    }
+}
+
 /// The ⋯ menu: Download, Wrap Text, and Render Markdown for Markdown files.
 fn options_menu(ctx: &egui::Context, t: &Theme, open: egui::Id, at: Pos2, view: &View) -> Option<MenuAct> {
     ctx.data(|d| d.get_temp::<bool>(open))?;
@@ -518,7 +625,7 @@ fn language_picker(ctx: &egui::Context, t: &Theme, open: egui::Id, at: Pos2, cur
             }
             ui.add_space(4.0);
             let q = query.to_lowercase();
-            ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+            crate::ui::scroll::vertical().max_height(240.0).show(ui, |ui| {
                 for lang in EXTENSIONS.iter().filter(|l| q.is_empty() || l.to_lowercase().contains(&q)) {
                     let on = *lang == current;
                     if super::ctx_row(ui, t, None, lang, on.then_some(icon::CHECK), false, true).clicked() {
@@ -573,6 +680,14 @@ mod tests {
         assert!(notice.starts_with("... (") && notice.ends_with(" left)"));
         let (_, notice) = shown(&text, 0, 8, 6, true);
         assert_eq!(notice, "\n... (2 lines left)");
+    }
+
+    #[test]
+    fn a_copy_leaves_out_the_notice() {
+        let file = "héllo\nwörld";
+        assert_eq!(copied_text(file, 1..4), "éll");
+        // (Everything selected, "... (3 KB left)" with it.)
+        assert_eq!(copied_text(file, 0..40), file);
     }
 
     #[test]

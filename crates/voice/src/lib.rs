@@ -48,6 +48,7 @@ mod mic;
 mod mic_sound;
 mod mixer;
 mod presentation;
+mod regions;
 mod screen;
 mod settings;
 mod stats;
@@ -86,6 +87,7 @@ use zeroize::Zeroizing;
 
 pub use audio::call_input_level_db;
 pub use ogg_opus::{OPUS_RATE, OggOpus};
+pub use regions::{RegionLatency, RegionServers, rank_regions};
 pub use voice_message::{Recorder as VoiceMessageRecorder, Recording as VoiceMessage, Source as VoiceMessageSource, Status as VoiceMessageStatus};
 pub(crate) use presentation::{PlaybackFrame, Presentation};
 pub use settings::{
@@ -783,7 +785,8 @@ pub fn screen_sources() -> Result<Vec<ScreenSource>, String> {
 /// The other applications playing sound now, by name, for choosing which of them a share's
 /// sound includes. RustCord's own sound (the call) is never listed, nor shared. Blocking, a
 /// few ms (up to 3 s when the sound server doesn't answer): call it off the UI thread. Linux
-/// only; elsewhere empty, and a share's sound is every application's but RustCord's.
+/// only; elsewhere empty: there a shared window brings its own application's sound, and a
+/// screen every application's but RustCord's.
 pub fn stream_audio_apps() -> Vec<String> {
     screen::audio_apps()
 }
@@ -1086,7 +1089,8 @@ impl VoiceHandle {
     /// Go Live: capture `source`, encode H.264 (Media Foundation hardware encoder on Windows,
     /// NVENC or VA-API through GStreamer on Linux, OpenH264 as the fallback) and send it on a
     /// second voice connection that shares this call's DAVE identity. `with_audio` also sends
-    /// what this computer plays, except RustCord itself (process loopback: Windows build
+    /// the shared window's own sound, or with a screen what this computer plays, except
+    /// RustCord itself (process loopback: Windows build
     /// 20348+ leaves out RustCord's process tree, Windows 10 from version 2004 captures every
     /// other application and mixes them; on older Windows the share continues without audio;
     /// Linux captures every other application through PulseAudio or PipeWire and mixes them).
