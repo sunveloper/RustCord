@@ -49,6 +49,11 @@ if not defined NASM (echo NASM is missing: install it, see the README's Quick St
 if not defined ASM_NASM set "ASM_NASM=%NASM%"
 echo NASM: found
 
+rem MinGW's bin on PATH can put an old cmake (3.30) first, and its headers break
+rem the bindings: use the installed cmake, and the MSVC target for clang.
+if exist "%ProgramFiles%\CMake\bin\cmake.exe" set "PATH=%ProgramFiles%\CMake\bin;%PATH%"
+if not defined BINDGEN_EXTRA_CLANG_ARGS set "BINDGEN_EXTRA_CLANG_ARGS=-target x86_64-pc-windows-msvc"
+
 :llvm
 rem LLVM's libclang makes BoringSSL's Rust bindings.
 if not defined LIBCLANG_PATH if exist "%ProgramFiles%\LLVM\bin\libclang.dll" set "LIBCLANG_PATH=%ProgramFiles%\LLVM\bin"
@@ -65,7 +70,10 @@ if not defined VER (echo Couldn't read the version from Cargo.toml & exit /b 1)
 
 if not exist dist mkdir dist
 target\release\rustcord-pack.exe target\release\rustcord-setup.exe "dist\RustCordSetup-%VER%%SUFFIX%.exe" || exit /b 1
-powershell -NoProfile -Command "$h = (Get-FileHash -Algorithm SHA256 'dist\RustCordSetup-%VER%%SUFFIX%.exe').Hash.ToLower(); Set-Content -Encoding ascii 'dist\RustCordSetup-%VER%%SUFFIX%.exe.sha256' ($h + '  RustCordSetup-%VER%%SUFFIX%.exe')" || exit /b 1
+rem pwsh 7 first: under a pwsh parent, powershell 5 may lack Get-FileHash's module.
+set "PS_EXE=pwsh"
+where /q pwsh || set "PS_EXE=powershell"
+%PS_EXE% -NoProfile -Command "$h = (Get-FileHash -Algorithm SHA256 'dist\RustCordSetup-%VER%%SUFFIX%.exe').Hash.ToLower(); Set-Content -Encoding ascii 'dist\RustCordSetup-%VER%%SUFFIX%.exe.sha256' ($h + '  RustCordSetup-%VER%%SUFFIX%.exe')" || exit /b 1
 
 rem The update key's signature, made where the key is (only the maintainer's PC).
 if exist "dist\RustCordSetup-%VER%%SUFFIX%.exe.sig" del "dist\RustCordSetup-%VER%%SUFFIX%.exe.sig"
