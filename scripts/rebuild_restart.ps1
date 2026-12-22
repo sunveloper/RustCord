@@ -1,5 +1,5 @@
 # Elevated: build the installer, then kill + silent install. Not elevated: start the app.
-# Run through rebuid_restart.cmd. REBUILD_TEST (tests only): no UAC, no pause.
+# Run through rebuild_restart.cmd. REBUILD_TEST (tests only): no UAC, no pause.
 param([switch]$Elevated)
 
 $root = Split-Path -Parent $PSScriptRoot

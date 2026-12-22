@@ -12,7 +12,7 @@ import time
 import unittest
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-FILES = ("rebuid_restart.cmd", "scripts/rebuid_restart.ps1")
+FILES = ("rebuild_restart.cmd", "scripts/rebuild_restart.ps1")
 HOSTS = [h for h in ("pwsh", "powershell") if shutil.which(h)]
 
 
@@ -56,7 +56,7 @@ class Tests(unittest.TestCase):
         return r.returncode, lines, r.stdout + r.stderr
 
     def wrapper(self, **env):
-        return self.run_cmd(["cmd", "/c", str(self.root / "rebuid_restart.cmd")], **env)
+        return self.run_cmd(["cmd", "/c", str(self.root / "rebuild_restart.cmd")], **env)
 
     def path_without_pwsh(self):
         system = pathlib.Path(os.environ["SystemRoot"]) / "System32"

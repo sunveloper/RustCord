@@ -1,8 +1,8 @@
 @echo off
 rem Build the installer, install it over the running RustCord and start it again.
 setlocal
-set "SCRIPT=%~dp0scripts\rebuid_restart.ps1"
-set "REBUILD_MARK=%TEMP%\rebuid_restart_%RANDOM%%RANDOM%.mark"
+set "SCRIPT=%~dp0scripts\rebuild_restart.ps1"
+set "REBUILD_MARK=%TEMP%\rebuild_restart_%RANDOM%%RANDOM%.mark"
 where /q pwsh || goto ps5
 call pwsh -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%"
 set "RC=%ERRORLEVEL%"
