@@ -891,9 +891,12 @@ impl State {
 
         #[cfg(feature = "accesskit")]
         if let Some(accesskit) = self.accesskit.as_mut() {
-            if let Some(update) = accesskit_update {
+            if let Some(mut update) = accesskit_update {
                 crate::profile_scope!("accesskit");
-                accesskit.update_if_active(|| update);
+                accesskit.update_if_active(|| {
+                    sanitize_accesskit_focus(&mut update);
+                    update
+                });
             }
         }
     }
@@ -2166,5 +2169,46 @@ mod tests {
             }],
         );
         assert_eq!(text, "é não peça àğİşçãê你");
+    }
+
+    #[cfg(feature = "accesskit")]
+    #[test]
+    fn accesskit_focus_missing_from_nodes_falls_back_to_root() {
+        use super::{accesskit, sanitize_accesskit_focus};
+        let root = accesskit::NodeId(1);
+        let present = accesskit::NodeId(2);
+        let missing = accesskit::NodeId(99);
+        let make_update = |focus| accesskit::TreeUpdate {
+            nodes: vec![
+                (root, accesskit::NodeBuilder::new(accesskit::Role::Window).build()),
+                (present, accesskit::NodeBuilder::new(accesskit::Role::Button).build()),
+            ],
+            tree: Some(accesskit::Tree::new(root)),
+            focus,
+        };
+
+        let mut bad = make_update(missing);
+        sanitize_accesskit_focus(&mut bad);
+        assert_eq!(bad.focus, root);
+
+        let mut good = make_update(present);
+        sanitize_accesskit_focus(&mut good);
+        assert_eq!(good.focus, present);
+    }
+}
+
+#[cfg(feature = "accesskit")]
+fn sanitize_accesskit_focus(update: &mut accesskit::TreeUpdate) {
+    let Some(root) = update.tree.as_ref().map(|t| t.root) else {
+        return;
+    };
+    if update.focus != root && !update.nodes.iter().any(|(id, _)| *id == update.focus) {
+        log::debug!(
+            "op=accesskit_focus_fallback missing_focus={} root={} nodes={}",
+            update.focus.0,
+            root.0,
+            update.nodes.len()
+        );
+        update.focus = root;
     }
 }

@@ -436,7 +436,15 @@ impl RustCord {
     pub(super) fn open_text_preview(&mut self, a: Attachment, view: View) {
         self.text_previews.touch(&a.url);
         // (Out of the message box: the window's text takes the keys.)
-        self.ctx.memory_mut(|m| m.request_focus(full_text_id(a.id)));
+        if focus_full_text(&view) {
+            self.ctx.memory_mut(|m| m.request_focus(full_text_id(a.id)));
+        } else {
+            self.ctx.memory_mut(|m| {
+                if let Some(focused) = m.focused() {
+                    m.surrender_focus(focused);
+                }
+            });
+        }
         self.text_previews.full = Some((a, view));
     }
 
@@ -468,6 +476,10 @@ impl RustCord {
                     let scroll = if view.wrap || markdown { crate::ui::scroll::vertical() } else { crate::ui::scroll::both() };
                     scroll.id_salt(("text_preview_full", a.id)).auto_shrink([false, false]).show(ui, |ui| {
                         if markdown {
+                            let id = full_text_id(a.id);
+                            if ui.memory(|m| m.has_focus(id)) {
+                                ui.memory_mut(|m| m.surrender_focus(id));
+                            }
                             self.render_markdown_sized(ui, &Message::default(), &text, 14.0, t.text_normal, &mut actions);
                             if !notice.is_empty() {
                                 ui.label(egui::RichText::new(&notice).size(14.0).color(t.text_muted));
@@ -532,6 +544,10 @@ impl RustCord {
 /// The whole file's text in the "View whole file" window.
 fn full_text_id(attachment: discord::model::Id) -> egui::Id {
     egui::Id::new(("text_preview_full_text", attachment))
+}
+
+fn focus_full_text(view: &View) -> bool {
+    !(view.markdown && is_markdown(&view.lang))
 }
 
 /// A file's laid-out text, selected and copied as in a browser: by dragging,
@@ -702,5 +718,17 @@ mod tests {
         let bytes = "héllo".as_bytes();
         assert_eq!(decode(&bytes[..2], true), "h");
         assert_eq!(decode(b"a\r\n\tb", false), "a\n    b");
+    }
+
+    #[test]
+    fn markdown_full_view_does_not_focus_missing_text_widget() {
+        let md = Attachment { filename: "README.md".into(), ..Default::default() };
+        let txt = Attachment { filename: "notes.txt".into(), ..Default::default() };
+        let md_view = View::new(&md);
+        let mut md_raw = View::new(&md);
+        md_raw.markdown = false;
+        assert!(!focus_full_text(&md_view));
+        assert!(focus_full_text(&md_raw));
+        assert!(focus_full_text(&View::new(&txt)));
     }
 }

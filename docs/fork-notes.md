@@ -152,3 +152,11 @@ Files: ui/chat.rs (composer + send branch), drafts.rs (name fn). Upstream merge 
   - Prints one line per action. Exit 0 ok; 1 on error or non-Windows (one-line reason on stderr).
   - Gotcha: Windows or an app uninstall may flip StartupApproved to `03`; hence rewritten every run.
   - Tests: `python scripts/test_install.py` (pure functions; no registry, kill or install).
+
+## View whole file crash (AccessKit focus not in node list)
+
+- Symptom: clicking "View whole file" on a text/markdown preview panicked on `main`: `panicked at accesskit_consumer-0.24.3\src\tree.rs:36:13: Focused id #<id> is not in the node list` (logged in `%APPDATA%\RustCord\RustCord\config\rustcord-previous.log`).
+- Root cause (confirmed): `egui 0.29.1` builds `accesskit::TreeUpdate { focus: self.memory.focused() ... }` without checking whether `focus` exists in `nodes`; `accesskit_consumer::State::validate_global` panics when a focused widget is not emitted in that pass. Triggered by `apps/rustcord/src/ui/text_preview.rs` `open_text_preview` calling `request_focus(full_text_id(a.id))` even when rendered Markdown (`view.markdown && is_markdown(&view.lang)`) skips `selectable_text` (or when toggling Render Markdown on while focused).
+- Fix: (1) `crates/vendor/egui-winit/src/lib.rs` `sanitize_accesskit_focus` falls back `update.focus` to `tree.root` (with `log::debug!`) whenever `update.focus` is absent from `update.nodes` before `accesskit.update_if_active` — guards all `request_focus` sites; (2) `apps/rustcord/src/ui/text_preview.rs` `focus_full_text` only focuses `full_text_id` when not rendering Markdown (surrenders focus otherwise, and on Markdown toggle).
+- Tests: `cargo test -p egui-winit accesskit_focus_missing_from_nodes_falls_back_to_root` and `cargo test -p rustcord --bin rustcord ui::text_preview::tests`.
+- Lesson: never `request_focus(id)` for a widget that may not be rendered in that pass; keep the `egui-winit` focus sanitizer on upstream merges until egui upgrades past 0.29.
