@@ -55,6 +55,20 @@ impl Mixer {
         });
         Ok(())
     }
+    /// Free a decoder for `user` when all are taken: first one that never played anything,
+    /// else one that is quiet now.
+    pub fn make_room(&mut self, user: u64) {
+        if self.speakers.len() < MAX_PARTICIPANTS - 1 || self.speakers.iter().any(|s| s.user == user) {
+            return;
+        }
+        let spare = self
+            .speakers
+            .iter()
+            .position(|s| s.length == 0 && s.activity == 0)
+            .or_else(|| self.speakers.iter().position(|s| s.activity == 0))
+            .unwrap_or(0);
+        self.speakers.remove(spare);
+    }
     pub fn remove(&mut self, user: u64) {
         self.speakers.retain(|s| s.user != user);
     }
@@ -104,13 +118,14 @@ impl Mixer {
         let mut output = [0.0; 960];
         let mut active = false;
         let mut heard = false;
+        let limit = crate::volume_limit();
         for speaker in &mut self.speakers {
             let gain = f32::from(
                 volumes
                     .iter()
                     .take(64)
                     .find(|(user, _)| *user == speaker.user)
-                    .map_or(100, |(_, percent)| (*percent).min(200)),
+                    .map_or(100, |(_, percent)| (*percent).min(limit)),
             ) / 100.0;
             let mut energy = 0.0;
             let mut filled = 0;
@@ -175,10 +190,9 @@ impl Mixer {
             }
             speaker.activity = crate::activity::hold(energy, speaker.activity);
         }
-        // Many people talking at once are hard-limited, not compressed.
-        output
-            .iter_mut()
-            .for_each(|sample| *sample = sample.clamp(-1.0, 1.0));
+        if limit == 200 {
+            output.iter_mut().for_each(|sample| *sample = sample.clamp(-1.0, 1.0));
+        }
         (active.then_some(output), heard)
     }
 }
@@ -193,6 +207,31 @@ mod tests {
         let mut encoded = [0; 1275];
         let length = encoder.encode_float(&pcm, &mut encoded).unwrap();
         encoded[..length].to_vec()
+    }
+    #[test]
+    fn a_full_mixer_makes_room_without_dropping_who_is_talking() {
+        let full = MAX_PARTICIPANTS as u64 - 1;
+        let mut mixer = Mixer::default();
+        mixer.make_room(1);
+        for user in 1..=full {
+            mixer.announce(user, user as u32).unwrap();
+        }
+        // The first one talks.
+        for sequence in 1..=6 {
+            mixer.push(1, sequence, opus(0.05));
+            mixer.pop();
+        }
+        assert_eq!(mixer.speaking().collect::<Vec<_>>(), [1]);
+        assert!(mixer.announce(500, 500).is_err());
+        mixer.make_room(2); // Known already: nobody leaves.
+        assert_eq!(mixer.user(2), Some(2));
+        for user in 500..900 {
+            mixer.make_room(user);
+            mixer.announce(user, user as u32).unwrap();
+        }
+        assert_eq!(mixer.user(1), Some(1));
+        assert_eq!(mixer.user(899), Some(899));
+        assert_eq!(mixer.speakers.len() as u64, full);
     }
     #[test]
     fn independent_streams_mix_on_one_clock_and_release_on_leave() {

@@ -77,6 +77,7 @@ enum File {
 /// The files fetched for previews, and their laid-out text.
 #[derive(Default)]
 pub struct TextPreviews {
+    pub(super) code: Option<super::code_view::Code>,
     files: HashMap<String, File>,
     tick: u64,
     /// Laid-out text by (url, what's shown, language, wrap width, colour):
@@ -235,7 +236,7 @@ impl RustCord {
         if file.is_none() {
             actions.push(UiAction::FetchTextPreview(a.url.clone()));
         }
-        let view_id = egui::Id::new(("text_preview", a.id));
+        let view_id = ui.id().with(("text_preview", a.id));
         let mut view: View = ui.ctx().data(|d| d.get_temp(view_id)).unwrap_or_else(|| View::new(a));
         let before = view.clone();
         let ready = match file {
@@ -553,7 +554,7 @@ fn focus_full_text(view: &View) -> bool {
 /// A file's laid-out text, selected and copied as in a browser: by dragging,
 /// a double or triple click, Ctrl+A and Ctrl+C. What follows `file` in the
 /// layout ("... (3 KB left)") isn't part of a copy.
-fn selectable_text(ui: &mut Ui, id: egui::Id, galley: Arc<Galley>, file: &str, t: &Theme) {
+pub(super) fn selectable_text(ui: &mut Ui, id: egui::Id, galley: Arc<Galley>, file: &str, t: &Theme) {
     let (_, rect) = ui.allocate_space(galley.size());
     let resp = ui.interact(rect, id, Sense::click_and_drag()).on_hover_cursor(CursorIcon::Text);
     let mut selection: TextCursorState = ui.data(|d| d.get_temp(id)).unwrap_or_default();

@@ -463,6 +463,7 @@ impl RustCord {
                         description: None,
                         filename: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into()),
                         data: UploadData::Disk(p.clone()),
+                        anonymise: None,
                     }));
                     let values: Vec<usize> = (first..uploads.len()).collect();
                     Some(json!({ "type": 18, "component": with_id(json!({ "type": 19, "custom_id": f.custom_id, "values": values }), &f.id) }))
@@ -478,6 +479,7 @@ impl RustCord {
             self.api(&format!("interact:{nonce}"), reqwest::Method::POST, "/interactions", Some(body));
             return;
         }
+        self.rencord.name_uploads(&mut uploads);
         let tag = format!("formfiles:{nonce}");
         self.api_results.remove(&tag);
         self.api_pending.insert(tag.clone());
@@ -811,7 +813,7 @@ fn file_chip(ui: &mut Ui, t: &Theme, r: Rect, id: egui::Id, path: &std::path::Pa
     super::paint_text_emoji(ui, &ui.painter_at(r), pos2(x, r.center().y), &name, font, t.header_primary);
     // Discord's mini popover: a trash button, 6 px out past the corner.
     let pop = Rect::from_min_size(pos2(r.right() - 22.0, r.top() - 6.0), vec2(28.0, 28.0));
-    if busy || !ui.rect_contains_pointer(r.union(pop)) {
+    if busy || !eframe::pointer_over(ui, r.union(pop)) {
         return false;
     }
     let b = ui.interact(pop, id, Sense::click());

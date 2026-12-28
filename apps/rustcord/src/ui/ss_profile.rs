@@ -411,7 +411,7 @@ impl RustCord {
                                 eresp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), trf("Add emoji for trait {index}", &[("index", &(i + 1))])));
                                 let emoji = super::super::popups::card_cache(ui, ("trait_image", slot.emoji_id, &slot.emoji, slot.animated));
                                 match emoji.get_or_init(|| super::super::emoji_image(slot.emoji_id, slot.emoji.as_deref(), slot.animated.unwrap_or(false))) {
-                                    Some(u) => egui::Image::new(u.as_str()).paint_at(ui, er.shrink(2.0)),
+                                    Some(u) => super::super::paint_contained(ui, er.shrink(2.0), egui::Image::new(u.as_str())),
                                     None => {
                                         let c = if eresp.hovered() { t.interactive_hover } else { t.interactive_normal };
                                         ui.painter().text(er.center(), Align2::CENTER_CENTER, icon::EMOJI, icon_font(16.0), c);
@@ -630,7 +630,10 @@ impl RustCord {
         let icon = match &st.icon {
             IconEdit::New { .. } => Some(egui::ImageSource::from(ICON_PREVIEW)),
             IconEdit::Remove => None,
-            IconEdit::Keep => cached.get_or_init(|| p.icon_url()).as_deref().map(egui::ImageSource::from),
+            IconEdit::Keep => cached
+                .get_or_init(|| p.icon_url())
+                .as_deref()
+                .map(|url| egui::ImageSource::from(super::super::anim(url))),
         };
         Frame::none().fill(t.bg_floating).rounding(12.0).stroke(Stroke::new(1.0_f32, t.border_subtle)).show(ui, |ui| {
             ui.set_width(CARD_W);

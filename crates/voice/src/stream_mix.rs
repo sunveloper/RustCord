@@ -4,7 +4,7 @@
 //! Serein hands each watched stream's PCM to the call loop, which bridges it with
 //! `stream_playout` and mixes it with the participants' voices. RustCord's call starts before
 //! any stream and streams come and go, so each watch registers an input here instead.
-use crate::{Frame, PlaybackFrame, stream_playout::Playout};
+use crate::{Frame, PlaybackFrame, Stereo, both, stream_playout::Playout};
 use std::{
     sync::{
         Arc, Mutex, Weak,
@@ -27,7 +27,7 @@ const ATTENUATION_RELEASE: f32 = 0.1;
 struct Input {
     id: u64,
     receive: Receiver<PlaybackFrame>,
-    /// Playback percentage, 0..=200.
+    /// Playback percentage, 0..=500.
     volume: Arc<AtomicU16>,
     playout: Playout,
 }
@@ -89,11 +89,17 @@ impl StreamMix {
         self.lock().len()
     }
 
-    /// One call tick: add every watched stream to `call` (None when no participant spoke).
+    /// One call tick: add every watched stream, in stereo, to `call` (None when no
+    /// participant spoke), which plays on both sides.
     /// While `enabled` is false (deafened, or the call is not secure) queued PCM is dropped.
     /// While `talking` (someone else in the call is heard) the streams play lower by the
     /// "Stream Attenuation" setting, ramped across the frame so the change doesn't click.
-    pub fn mix(&self, call: Option<Frame>, enabled: bool, stalled: bool, talking: bool) -> Option<Frame> {
+    pub fn mix(&self, call: Option<Frame>, enabled: bool, stalled: bool, talking: bool) -> Option<Stereo> {
+        let voices = crate::settings::voices();
+        let call = call.map(|mut frame| {
+            crate::settings::scale(&mut frame, voices);
+            both(&frame)
+        });
         // Registration never blocks the media clock: a contended tick skips stream audio.
         let Ok(mut inputs) = self.inputs.try_lock() else {
             return call;
@@ -101,7 +107,8 @@ impl StreamMix {
         if inputs.is_empty() {
             return call;
         }
-        let target = if talking { crate::settings::stream_attenuation() } else { 0.0 };
+        let streams = crate::settings::streams();
+        let target = if talking && voices > 0.0 { crate::settings::stream_attenuation() } else { 0.0 };
         let from = f32::from_bits(self.lowered.load(Ordering::Relaxed));
         let rate = if target > from { ATTENUATION_ATTACK } else { ATTENUATION_RELEASE };
         let mut to = from + (target - from) * rate;
@@ -111,6 +118,7 @@ impl StreamMix {
         self.lowered.store(to.to_bits(), Ordering::Relaxed);
         let step = (to - from) / 960.0;
         let mut output = call;
+        let boost = crate::volume_limit() > 200;
         for input in inputs.iter_mut() {
             let volume = input.volume.load(Ordering::Relaxed);
             let Some(frame) = input.playout.next(&input.receive, volume, enabled, stalled) else {
@@ -120,10 +128,13 @@ impl StreamMix {
                 // Lock-free: lets the watched video follow this audio's estimated playout.
                 presentation.played(Instant::now() + OUTPUT_LATENCY);
             }
-            let mixed = output.get_or_insert([0.0; 960]);
+            let mixed = output.get_or_insert([[0.0; 2]; 960]);
             for (i, (out, sample)) in mixed.iter_mut().zip(frame.samples).enumerate() {
-                let gain = 1.0 - (from + step * (i + 1) as f32);
-                *out = (*out + sample * gain).clamp(-1.0, 1.0);
+                let gain = streams * (1.0 - (from + step * (i + 1) as f32));
+                for (out, sample) in out.iter_mut().zip(sample) {
+                    let sum = *out + sample * gain;
+                    *out = if boost { sum } else { sum.clamp(-1.0, 1.0) };
+                }
             }
         }
         output
@@ -135,7 +146,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mixer_keeps_the_voice_and_stream_sliders_independent() {
+        let _serial = crate::settings::test_serial();
+        crate::set_audio_settings(&crate::AudioSettings { voices: 0.5, streams: 0.25, ..Default::default() });
+        let mix = Arc::new(StreamMix::default());
+        assert_eq!(mix.mix(Some([0.5; 960]), true, false, false).unwrap()[0], [0.25; 2]);
+        let (send, _registration) = mix.register(Arc::new(AtomicU16::new(100)));
+        for _ in 0..3 {
+            send.send([0.5; 960].into()).unwrap();
+        }
+        let sum = mix.mix(Some([0.5; 960]), true, false, false).unwrap();
+        crate::set_audio_settings(&crate::AudioSettings::default());
+        assert_eq!(sum[0], [0.375; 2]);
+    }
+
+    #[test]
     fn watched_audio_mixes_with_the_call_at_its_volume_and_leaves_with_its_watch() {
+        let _serial = crate::settings::test_serial();
         let mix = Arc::new(StreamMix::default());
         assert_eq!(mix.mix(None, true, false, false), None);
         let volume = Arc::new(AtomicU16::new(50));
@@ -145,11 +172,11 @@ mod tests {
             send.send([0.4; 960].into()).unwrap();
         }
         let mixed = mix.mix(Some([0.1; 960]), true, false, false).unwrap();
-        assert!((mixed[0] - 0.3).abs() < 1e-6, "{}", mixed[0]);
+        assert!((mixed[0][1] - 0.3).abs() < 1e-6, "{:?}", mixed[0]);
         let alone = mix.mix(None, true, false, false).unwrap();
-        assert!((alone[0] - 0.2).abs() < 1e-6);
+        assert!((alone[0][0] - 0.2).abs() < 1e-6);
         // Deafened: queued stream audio is dropped, the call frame passes through.
-        assert_eq!(mix.mix(Some([0.0; 960]), false, false, false), Some([0.0; 960]));
+        assert_eq!(mix.mix(Some([0.0; 960]), false, false, false), Some([[0.0; 2]; 960]));
         volume.store(0, Ordering::Relaxed);
         for _ in 0..3 {
             send.send([0.4; 960].into()).unwrap();
@@ -166,7 +193,7 @@ mod tests {
         let (send, _registration) = mix.register(Arc::new(AtomicU16::new(100)));
         let tick = |talking: bool| {
             send.send([0.4; 960].into()).unwrap();
-            mix.mix(None, true, false, talking).map(|frame| frame[959])
+            mix.mix(None, true, false, talking).map(|frame| frame[959][0])
         };
         crate::settings::set_audio_settings(&crate::settings::AudioSettings {
             stream_attenuation: 0.5,

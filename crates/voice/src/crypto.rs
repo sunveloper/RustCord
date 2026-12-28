@@ -70,12 +70,13 @@ pub(crate) struct Rtp {
     pub rotation: Option<u8>,
     pub payload: Vec<u8>,
 }
-/// Feedback for RustCord's video SSRC, returned only after the whole compound packet validates.
+/// Feedback for the requested SSRC, returned only after the whole compound packet validates.
 #[derive(Default)]
 pub(crate) struct Feedback {
     pub keyframe: bool,
     pub nacks: Vec<u16>,
     pub loss: Option<u8>,
+    pub jitter: Option<u32>,
     pub bitrate: Option<u32>,
 }
 impl Encryption {
@@ -185,6 +186,8 @@ impl Encryption {
                     }
                     for report in content[start..end].as_chunks::<24>().0 {
                         if report[..4] == video_ssrc.to_be_bytes() {
+                            let jitter = u32::from_be_bytes(report[12..16].try_into().ok()?);
+                            feedback.jitter = Some(feedback.jitter.unwrap_or(0).max(jitter));
                             feedback.loss =
                                 Some(feedback.loss.map_or(report[4], |loss| loss.max(report[4])));
                         }
@@ -408,6 +411,12 @@ pub(crate) struct Dave {
     epochs: u16,
     identity: Arc<Identity>,
     pending_commit: Option<Vec<u8>>,
+    /// The channel is a Stage: Discord may run it without DAVE, and its audience is not
+    /// held to the group's size.
+    stage: bool,
+    /// This Stage runs without DAVE: media carries only the transport encryption. Kept
+    /// apart from the MLS state, so an empty session can never pass for a secured one.
+    transport_only: bool,
 }
 impl Dave {
     /// `peer` restricts a one-to-one DM to exactly two members; `None` follows the
@@ -438,10 +447,63 @@ impl Dave {
             epochs: 0,
             identity,
             pending_commit: None,
+            stage: false,
+            transport_only: false,
         })
     }
+    pub fn for_stage(mut self, stage: bool) -> Self {
+        self.stage = stage;
+        self
+    }
+    /// Discord chose DAVE version 0 for this connection. Stages are the only channels
+    /// that may run without end-to-end encryption, as in Discord's own client; everywhere
+    /// else this ends the call.
+    pub fn enter_transport_only(&mut self) -> Result<(), &'static str> {
+        if !self.stage {
+            return Err("Required DAVE version 1 encryption was not negotiated");
+        }
+        self.transport_only = true;
+        self.ready = true;
+        self.waiting = false;
+        Ok(())
+    }
+    pub fn transport_only(&self) -> bool {
+        self.transport_only
+    }
+    /// Without DAVE there is no group to check a speaker against: the voice server's
+    /// SSRC announcements alone say who is talking.
     pub fn contains(&self, user: u64) -> bool {
-        self.participants.contains(&user)
+        self.transport_only || self.participants.contains(&user)
+    }
+    /// Media may be sent: the keys are there and are not about to change.
+    pub fn can_send(&self) -> bool {
+        self.ready && !self.transitioning() && (self.transport_only || self.session.is_ready())
+    }
+    pub fn encrypt_opus(&mut self, opus: &[u8]) -> Result<Vec<u8>, &'static str> {
+        if self.transport_only {
+            return Ok(opus.to_vec());
+        }
+        Ok(self
+            .session
+            .encrypt_opus(opus)
+            .map_err(|_| "DAVE audio encryption failed")?
+            .into_owned())
+    }
+    pub fn encrypt_h264(&mut self, picture: &[u8]) -> Result<Vec<u8>, &'static str> {
+        if self.transport_only {
+            return Ok(picture.to_vec());
+        }
+        Ok(self
+            .session
+            .encrypt(davey::MediaType::VIDEO, davey::Codec::H264, picture)
+            .map_err(|_| "DAVE H264 encryption failed")?
+            .into_owned())
+    }
+    pub fn decrypt(&mut self, user: u64, media: davey::MediaType, data: &[u8]) -> Option<Vec<u8>> {
+        if self.transport_only {
+            return Some(data.to_vec());
+        }
+        self.session.decrypt(user, media, data).ok()
     }
     /// Only this device remains announced in the call.
     pub fn alone(&self) -> bool {
@@ -463,7 +525,12 @@ impl Dave {
             .is_some_and(|ids| ids.contains(&user))
     }
     pub fn connect(&mut self, users: &[u64]) -> Result<bool, &'static str> {
-        if users.len() > MAX_PARTICIPANTS
+        if self.transport_only {
+            return Ok(false);
+        }
+        // `validate_group` still bounds the MLS group itself.
+        let limit = if self.stage { usize::MAX } else { MAX_PARTICIPANTS };
+        if users.len() > limit
             || users.iter().any(|user| {
                 *user == 0
                     || self
@@ -476,7 +543,7 @@ impl Dave {
         let mut next = self.participants.clone();
         for user in users {
             if !next.contains(user) {
-                if next.len() == MAX_PARTICIPANTS {
+                if next.len() == limit {
                     return Err("Voice channel exceeds the participant limit");
                 }
                 next.push(*user);
@@ -501,6 +568,9 @@ impl Dave {
     pub fn disconnect(&mut self, user: u64) -> Result<bool, &'static str> {
         if user == self.own {
             return Err("Discord removed this device from the call");
+        }
+        if self.transport_only {
+            return Ok(false);
         }
         let before = self.participants.len() + self.announced.len();
         // The MLS group keeps them until Discord's removal commit; pruned afterwards.
@@ -799,6 +869,38 @@ mod tests {
         );
     }
     #[test]
+    fn only_a_stage_may_go_without_dave() {
+        let opus = b"synthetic opus";
+        let mut call = Dave::new(1, None, 3).unwrap();
+        assert!(call.enter_transport_only().is_err());
+        assert!(!call.ready && !call.can_send() && !call.contains(9));
+        assert!(call.encrypt_opus(opus).is_err());
+        assert!(call.decrypt(9, davey::MediaType::AUDIO, opus).is_none());
+
+        // A Stage that has not been told so still needs its group.
+        let mut stage = Dave::new(1, None, 3).unwrap().for_stage(true);
+        assert!(!stage.can_send() && !stage.contains(9));
+        assert!(stage.encrypt_opus(opus).is_err());
+        assert!(stage.encrypt_h264(opus).is_err());
+
+        stage.enter_transport_only().unwrap();
+        assert!(stage.can_send() && stage.contains(9));
+        assert_eq!(stage.encrypt_opus(opus).unwrap(), opus);
+        assert_eq!(stage.encrypt_h264(opus).unwrap(), opus);
+        assert_eq!(stage.decrypt(9, davey::MediaType::VIDEO, opus).unwrap(), opus);
+        // The audience coming and going never interrupts it.
+        assert!(!stage.connect(&[1, 9]).unwrap());
+        assert!(!stage.disconnect(9).unwrap());
+        assert!(stage.can_send() && !stage.should_wait_for_peer());
+        assert!(stage.disconnect(1).is_err());
+    }
+    #[test]
+    fn a_stage_audience_is_not_held_to_the_group_size() {
+        let crowd: Vec<u64> = (1..=300).collect();
+        assert!(Dave::new(1, None, 3).unwrap().connect(&crowd).is_err());
+        assert!(Dave::new(1, None, 3).unwrap().for_stage(true).connect(&crowd).unwrap());
+    }
+    #[test]
     fn rtp_authentication_bounds_and_nonce_exhaustion() {
         assert_eq!(
             tracing::level_filters::STATIC_MAX_LEVEL,
@@ -1037,6 +1139,7 @@ mod tests {
         let mut report = vec![0; 24];
         report[..4].copy_from_slice(&42u32.to_be_bytes());
         report[4] = 32;
+        report[12..16].copy_from_slice(&480u32.to_be_bytes());
         let mut compound = rtcp(201, 1, &[&9u32.to_be_bytes()[..], &report].concat());
         report[4] = 64;
         compound.extend(rtcp(200, 1, &[&[0; 24][..], &report].concat()));
@@ -1059,9 +1162,11 @@ mod tests {
         assert!(feedback.keyframe);
         assert_eq!(feedback.nacks, [65535, 0, 1]);
         assert_eq!(feedback.loss, Some(64));
+        assert_eq!(feedback.jitter, Some(480));
         assert_eq!(feedback.bitrate, Some(500));
         let unrelated = crypto.feedback(&packet, 43).unwrap();
         assert!(!unrelated.keyframe && unrelated.nacks.is_empty());
+        assert!(unrelated.jitter.is_none());
         assert!(unrelated.loss.is_none() && unrelated.bitrate.is_none());
         for i in 0..packet.len() {
             let mut corrupt = packet.clone();

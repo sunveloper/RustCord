@@ -172,7 +172,7 @@ fn super_reaction_toggle(ui: &mut Ui, t: &Theme, rect: Rect, on: &mut bool, nitr
 /// while typing. It keeps the cursor while the picker is open. Returns
 /// whether the text changed (typed or cleared) and whether Enter was pressed
 /// in it.
-fn search_field(ui: &mut Ui, t: &Theme, text: &mut String, hint: &str, salt: &str, focus: bool) -> (bool, bool) {
+pub(super) fn search_field(ui: &mut Ui, t: &Theme, text: &mut String, hint: &str, salt: &str, focus: bool) -> (bool, bool) {
     let rect = ui.max_rect();
     let id = egui::Id::new(("expr_search", salt));
     let focused = ui.memory(|m| m.has_focus(id));
@@ -254,7 +254,7 @@ fn paint_badge(ui: &Ui, t: &Theme, r: Rect, b: &Badge, color: Color32) {
             ui.painter().rect_filled(r, r.width() * 0.3, overlay(0.16));
             ui.painter().with_clip_rect(r).text(r.center(), Align2::CENTER_CENTER, s, bold_font((r.height() * 0.34).max(7.0)), t.header_primary);
         }
-        Badge::Emoji(u) => egui::Image::new(u.as_str()).show_loading_spinner(false).paint_at(ui, r),
+        Badge::Emoji(u) => super::paint_contained(ui, r, egui::Image::new(u.as_str()).show_loading_spinner(false)),
         Badge::Nitro => {
             ui.painter().text(r.center(), Align2::CENTER_CENTER, icon::NITRO, icon_font(r.height() * 0.72), color);
         }
@@ -524,7 +524,7 @@ fn footer(ui: &Ui, t: &Theme, rect: Rect, picture: Option<&str>, title: &str, su
     let mut x = rect.left() + RAIL + 16.0;
     if let Some(u) = picture {
         let r = Rect::from_center_size(pos2(x + 14.0, rect.center().y), vec2(28.0, 28.0));
-        egui::Image::new(u).show_loading_spinner(false).paint_at(ui, r);
+        super::paint_contained(ui, r, egui::Image::new(u).show_loading_spinner(false));
         x += 36.0;
     }
     let right = if badge.is_some() { rect.right() - 48.0 } else { rect.right() - 12.0 };
@@ -571,7 +571,7 @@ pub(super) fn sticker_uri(ctx: &egui::Context, id: discord::model::Id, format: u
     let ppp = ctx.pixels_per_point();
     // Discord asks for 160 px, or 320 on high-density screens.
     let fetch = if ppp > 1.0 { 320 } else { 160 };
-    let play = play && animating();
+    let play = play && super::sticker_plays();
     if format == 3 {
         let json = Sticker::animated_url(id, 3, fetch)?;
         let px = (size * ppp).round().clamp(16.0, 512.0) as u32;
@@ -590,8 +590,23 @@ pub(super) fn sticker_uri(ctx: &egui::Context, id: discord::model::Id, format: u
     still
 }
 
+fn sticker_motion(requested: bool, mode: u8, fast: bool, hovered: impl FnOnce() -> bool) -> bool {
+    mode != 2 && if fast { hovered() } else { requested }
+}
+
+#[test]
+fn fast_stickers_require_the_pointer_even_with_an_open_popout() {
+    assert!(!sticker_motion(true, 1, true, || false));
+    assert!(sticker_motion(false, 1, true, || true));
+    assert!(!sticker_motion(true, 2, true, || true));
+    assert!(sticker_motion(true, 0, false, || false));
+}
+
 /// Draw a sticker into `rect` (a faint tile until it has loaded).
 pub(super) fn paint_sticker(ui: &Ui, rect: egui::Rect, id: discord::model::Id, format: u8, play: bool, tint: Option<Color32>) {
+    // A popout or keyboard selection normally counts as interaction.
+    // In High Performance Mode only the picture under the pointer plays.
+    let play = sticker_motion(play, super::sticker_animation(), super::high_performance(), || eframe::pointer_over(ui, rect));
     match sticker_uri(ui.ctx(), id, format, rect.width(), play) {
         Some(uri) => {
             let img = egui::Image::new(uri).show_loading_spinner(false).maintain_aspect_ratio(true);
@@ -882,7 +897,7 @@ fn tile_frame(ui: &Ui, rect: Rect, moving: &str, scrolling: bool, played: &mut V
 /// tiles show a still and the hovered one plays once the pointer rests on
 /// it. The hovered tile gets a star (favourite) when `favs` is loaded.
 #[allow(clippy::too_many_arguments)]
-fn masonry(ui: &mut Ui, t: &Theme, salt: &str, tiles: &[Tile], favs: Option<&Frecency>, autoplay: bool, action: &mut Option<GifAction>, played: &mut Vec<String>) {
+fn masonry(ui: &mut Ui, t: &Theme, salt: &str, tiles: &[Tile], mut library: Option<&mut super::gif_folders::Library>, favs: Option<&Frecency>, autoplay: bool, action: &mut Option<GifAction>, played: &mut Vec<String>) {
     crate::ui::scroll::vertical().id_salt(("gif_grid", salt)).auto_shrink([false, false]).show(ui, |ui| {
         let gap = 6.0;
         let col_w = ((ui.available_width() - gap) / 2.0).floor();
@@ -902,7 +917,8 @@ fn masonry(ui: &mut Ui, t: &Theme, salt: &str, tiles: &[Tile], favs: Option<&Fre
             if !ui.is_rect_visible(rect) {
                 continue;
             }
-            let resp = ui.interact(rect, ui.id().with(("gif_tile", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let resp = ui.interact(rect, ui.id().with(("gif_tile", i)), if library.is_some() { Sense::click_and_drag() } else { Sense::click() }).on_hover_cursor(egui::CursorIcon::PointingHand);
+            if let Some(lib) = library.as_deref_mut() { lib.tile(&resp, &tile.fav.url); }
             let hot = resp.hovered();
             ui.painter().rect_filled(rect, 6.0, overlay(0.06));
             if tile.still.ends_with(POSTER) {
@@ -931,7 +947,7 @@ fn masonry(ui: &mut Ui, t: &Theme, salt: &str, tiles: &[Tile], favs: Option<&Fre
             if let Some(f) = favs {
                 let fav = f.is_favorite_gif(&tile.fav.url);
                 let sr = Rect::from_min_size(pos2(rect.right() - 34.0, rect.top() + 6.0), vec2(28.0, 28.0));
-                on_star = ui.rect_contains_pointer(sr);
+                on_star = eframe::pointer_over(ui, sr);
                 ui.painter().rect_filled(sr, 6.0, Color32::from_black_alpha(if on_star { 210 } else { 150 }));
                 let (glyph, c) = if fav { (GLYPH_STAR_FILLED, GOLD) } else { (GLYPH_STAR, if on_star { GOLD } else { Color32::WHITE }) };
                 ui.painter().text(sr.center(), Align2::CENTER_CENTER, glyph, icon_font(15.0), c);
@@ -987,7 +1003,7 @@ fn gif_home(ui: &mut Ui, t: &Theme, fav_bg: Option<(String, String)>, trending_b
                 }
                 // (Cropped to fill the tile: decoded as wide as the tile, at least.)
                 let cover = Rect::from_min_size(rect.min, vec2(rect.width(), rect.width().max(rect.height())));
-                let frame = if autoplay { tile_frame(ui, cover, &moving, scrolling, played) } else { None };
+                let frame = if autoplay || hot { tile_frame(ui, cover, &moving, scrolling, played) } else { None };
                 paint_cover(ui, rect, frame.as_deref().unwrap_or(&still), rounding);
             }
             let shade = if i == 0 {
@@ -1066,6 +1082,7 @@ impl RustCord {
                     emoji_hovered: None,
                     gif_page: GifPage::Home,
                     favourites_search: String::new(),
+                    gif_library: None,
                 });
                 self.enter_tab(tab);
             }
@@ -1327,9 +1344,12 @@ impl RustCord {
         });
         // Discord's "Play GIFs when Discord is focused" (and RustCord focused,
         // reduced motion off: `playing` checks those).
-        let autoplay = self.discord_setting("gif_auto_play", true);
+        let autoplay = super::GIF_AUTO_PLAY.load(Relaxed);
         let mut action = None;
         let mut played = Vec::new();
+        let mut save = None;
+        let local = self.store.me_id().filter(|_| page == GifPage::Favourites)
+            .and_then(|me| self.rencord.enabled("BetterGifPicker").map(|plugin| (plugin, format!("folders:{me}"))));
         {
             let (Some(g), Some(p)) = (self.gif_picker.as_mut(), self.compose.expression.as_mut()) else { return };
             let favs = self.compose.frecency.as_ref();
@@ -1368,18 +1388,25 @@ impl RustCord {
                     None if frecency_busy => spinner_in(&mut bui, body),
                     None => centred_note(ui, t, body, crate::i18n::tr("Couldn't load your favourite GIFs.")),
                     Some(f) => {
+                        let library = local.as_ref().map(|(plugin, key)| p.gif_library.get_or_insert_with(|| super::gif_folders::Library::load(&plugin.settings.text(key))));
+                        let mut library = library;
+                        if let Some(lib) = library.as_deref_mut() {
+                            lib.bar(&mut bui, t);
+                            save = lib.save(&f.favorite_gifs);
+                        }
+                        let body = bui.available_rect_before_wrap();
                         let q = p.favourites_search.trim().to_lowercase();
                         let tiles: Vec<Tile> = f
                             .favorite_gifs
                             .iter()
-                            .filter(|g| q.is_empty() || g.url.to_lowercase().contains(&q) || g.src.to_lowercase().contains(&q))
+                            .filter(|g| library.as_ref().map_or_else(|| q.is_empty() || g.url.to_lowercase().contains(&q) || g.src.to_lowercase().contains(&q), |lib| lib.matches(&g.url, &g.src, &q)))
                             .map(Tile::from_favourite)
                             .collect();
                         if tiles.is_empty() {
-                            let note = if q.is_empty() { crate::i18n::tr("No favourites yet: hover a GIF and click its star.") } else { crate::i18n::tr("No favourites match that search.") };
+                            let note = if !f.favorite_gifs.is_empty() && q.is_empty() { crate::i18n::tr("This folder is empty.") } else if q.is_empty() { crate::i18n::tr("No favourites yet: hover a GIF and click its star.") } else { crate::i18n::tr("No favourites match that search.") };
                             centred_note(ui, t, body, note);
                         } else {
-                            masonry(&mut bui, t, "favourites", &tiles, favs, autoplay, &mut action, &mut played);
+                            masonry(&mut bui, t, "favourites", &tiles, library, favs, autoplay, &mut action, &mut played);
                         }
                     }
                 }
@@ -1391,12 +1418,18 @@ impl RustCord {
                     Some(Ok(list)) => {
                         let tiles: Vec<Tile> = list.iter().map(Tile::from_gif).collect();
                         let salt = if searching { "results" } else { "trending" };
-                        masonry(&mut bui, t, salt, &tiles, favs, autoplay, &mut action, &mut played);
+                        masonry(&mut bui, t, salt, &tiles, None, favs, autoplay, &mut action, &mut played);
                     }
                 }
             } else {
                 let fav_bg = favs.and_then(|f| f.favorite_gifs.first()).map(|g| (poster(&g.src), format!("{}#anim", g.src)));
                 gif_home(&mut bui, t, fav_bg, trending_bg, &cats, autoplay, &mut action, &mut played);
+            }
+        }
+
+        if let (Some(json), Some((_, key))) = (save, local) {
+            if let Some(i) = self.rencord.entries().iter().position(|e| e.meta.id == "BetterGifPicker") {
+                self.rencord.set_setting(i, &key, rencord::SettingValue::Text(json));
             }
         }
 
@@ -2030,7 +2063,7 @@ impl RustCord {
                 }
                 let size = (cell.width() - 8.0).clamp(20.0, 40.0);
                 let pic = Rect::from_center_size(cell.center(), vec2(size, size));
-                egui::Image::new(uri).show_loading_spinner(false).paint_at(ui, pic);
+                super::paint_contained(ui, pic, egui::Image::new(uri).show_loading_spinner(false));
                 if lock {
                     // Discord's locked emoji: 60 % black over it, a 16 px lock.
                     ui.painter().rect_filled(pic, 2.0, Color32::from_black_alpha(153));

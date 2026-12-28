@@ -58,7 +58,7 @@ use crate::i18n::{tr, trf};
 use crate::voice_call::OverlayGame;
 use discord::model::{Id, User};
 use eframe::egui;
-use model::{Action, Chat, ImageKey, Line, Member, Model, Notice, NoticeKind, Voice};
+use model::{Action, Browse, BrowseGuild, Chat, ImageKey, Line, Member, Model, Notice, NoticeKind, Voice};
 use std::collections::{HashMap, VecDeque};
 use thread::{Cmd, Config, Event};
 use std::hash::{Hash, Hasher};
@@ -112,6 +112,9 @@ pub struct Overlay {
     chat_closed: bool,
     /// Channels opened in the overlay chat, newest first.
     recent_chats: Vec<Id>,
+    /// Picking another channel for the overlay chat, from this server or
+    /// (`Some(None)`) your direct messages.
+    browse: Option<Option<Id>>,
     /// Games the overlay has been over since RustCord started, newest
     /// first (Settings > Game Overlay > Games).
     pub seen: Vec<OverlayGame>,
@@ -126,6 +129,17 @@ impl Overlay {
         if let Some(w) = &self.window {
             w.send(Cmd::Unlock(on));
         }
+    }
+
+    /// The game in front right now (for Game Mode, which keeps the watch running when the
+    /// overlay is off).
+    pub fn foreground_game(&self) -> Option<isize> {
+        self.watch.as_ref().and_then(sys::Watch::game)
+    }
+
+    /// Whether a game [`foreground_game`](Self::foreground_game) gave is still open.
+    pub fn game_running(&self, game: isize) -> bool {
+        self.watch.as_ref().is_some_and(|w| w.running(game))
     }
 
     fn notice(&mut self, kind: NoticeKind, title: String, body: String, avatar: Option<ImageKey>) {
@@ -143,9 +157,13 @@ impl Overlay {
 pub fn combo_pressed() -> Option<(u32, u32)> {
     use crate::hotkey::pressed;
     let mods = [(0x12, MOD_ALT), (0x11, MOD_CONTROL), (0x10, MOD_SHIFT)].into_iter().filter(|(vk, _)| pressed(*vk)).fold(0, |m, (_, bit)| m | bit);
-    // Keyboard keys only (no mouse buttons), the modifiers and Windows keys aside.
-    let key = (0x08..=0xfe_u32).filter(|vk| !matches!(vk, 0x10..=0x12 | 0x5b | 0x5c | 0xa0..=0xa5)).find(|vk| pressed(*vk))?;
-    combo(key, mods)
+    combo(key_down(pressed)?, mods)
+}
+
+/// A keyboard key that is `down` (no mouse button), the modifiers and
+/// Windows keys aside.
+pub fn key_down(down: impl Fn(u32) -> bool) -> Option<u32> {
+    (0x08..=0xfe_u32).filter(|vk| !matches!(vk, 0x10..=0x12 | 0x5b | 0x5c | 0xa0..=0xa5)).find(|vk| down(*vk))
 }
 
 /// The same from the keys RustCord's window was given (Linux and macOS,
@@ -162,7 +180,7 @@ pub fn combo_typed(input: &egui::InputState) -> Option<(u32, u32)> {
 }
 
 /// An egui key as Windows' virtual key (as shortcuts are saved).
-fn virtual_key(key: egui::Key) -> Option<u32> {
+pub(crate) fn virtual_key(key: egui::Key) -> Option<u32> {
     use egui::Key as K;
     let name = key.name();
     // A to Z and 0 to 9: their own character.
@@ -214,6 +232,9 @@ fn combo(key: u32, mods: u32) -> Option<(u32, u32)> {
 /// The keys of a shortcut, one keycap each ("SHIFT", "`").
 pub fn shortcut_keys(key: u32, mods: u32) -> Vec<String> {
     let mut keys: Vec<String> = [(MOD_CONTROL, "CTRL"), (MOD_ALT, "ALT"), (MOD_SHIFT, "SHIFT")].into_iter().filter(|(bit, _)| mods & bit != 0).map(|(_, name)| name.to_string()).collect();
+    // Mouse buttons held with a toggle shortcut's mouse button.
+    use crate::hotkey::{MIDDLE_BUTTON, MOD_MIDDLE, MOD_MOUSE4, MOD_MOUSE5};
+    keys.extend([(MOD_MIDDLE, MIDDLE_BUTTON), (MOD_MOUSE4, 5), (MOD_MOUSE5, 6)].into_iter().filter(|(bit, _)| mods & bit != 0).map(|(_, vk)| crate::hotkey::name(vk).to_uppercase()));
     keys.push(crate::hotkey::name(key).to_uppercase());
     keys
 }
@@ -252,11 +273,13 @@ impl RustCord {
     /// send it what it shows when that changed.
     pub fn overlay_tick(&mut self, ctx: &egui::Context) {
         let on = self.voice_ui.prefs.game_overlay;
-        if on != self.overlay.watch.is_some() && !(on && self.overlay.watch_failed) {
+        // (Game Mode needs to know of games too.)
+        let watch_wanted = on || self.prefs.game_mode != crate::hibernate::GameMode::Off || !self.prefs.game_modes.is_empty();
+        if watch_wanted != self.overlay.watch.is_some() && !(watch_wanted && self.overlay.watch_failed) {
             // (Dropping the watch and the thread closes everything.)
             let o = &mut self.overlay;
             *o = Overlay { notices: std::mem::take(&mut o.notices), seen: std::mem::take(&mut o.seen), watch_failed: o.watch_failed, ..Default::default() };
-            if on {
+            if watch_wanted {
                 self.overlay.watch = sys::Watch::start(ctx);
                 self.overlay.watch_failed = self.overlay.watch.is_none();
             }
@@ -273,6 +296,22 @@ impl RustCord {
             }
         }
         let game = self.overlay.watch.as_ref().and_then(sys::Watch::game);
+        if !on {
+            // The overlay is off: keep only the watch (and its rules) for
+            // Game Mode; close and forget the overlay itself.
+            if self.overlay.window.is_some() {
+                self.overlay_thread(ctx, false);
+            }
+            if self.overlay.unlocked || self.overlay.target.is_some() || self.overlay.chat.is_some() || self.overlay.chat_closed || !self.overlay.recent_chats.is_empty() {
+                let watch = self.overlay.watch.take();
+                let watch_failed = self.overlay.watch_failed;
+                let notices = std::mem::take(&mut self.overlay.notices);
+                let seen = std::mem::take(&mut self.overlay.seen);
+                let rules = self.overlay.rules;
+                self.overlay = Overlay { watch, watch_failed, notices, seen, rules, ..Default::default() };
+            }
+            return;
+        }
         // A game leaving the front (Alt + Tab) takes the unlocked overlay
         // with it, as Discord's goes with its game.
         if game.is_none() && self.overlay.target.is_some() && self.overlay.unlocked {
@@ -314,6 +353,11 @@ impl RustCord {
         if !self.overlay.pending.is_empty() {
             self.overlay_images_arrived(ctx);
         }
+        // A chat that stays on screen in game keeps its messages: after a
+        // reconnect too, and with another channel open in the window.
+        if let Some(channel) = self.overlay_chat_shown().filter(|c| self.store.messages.get(c).is_none_or(|m| !m.loaded || m.stale)) {
+            self.ensure_loaded(channel);
+        }
         let hash = self.overlay_hash();
         if self.overlay.sent == Some(hash) {
             return;
@@ -345,15 +389,17 @@ impl RustCord {
         }
     }
 
-    /// A game came to the front: listed in Settings > Game Overlay > Games.
-    fn overlay_saw(&mut self, game: isize) {
-        let Some((exe, title)) = sys::game_info(game) else { return };
+    /// A game came to the front: listed in Settings > Game Overlay > Games
+    /// (and under Game Mode). Its program's file name, if it could be told.
+    pub(crate) fn overlay_saw(&mut self, game: isize) -> Option<String> {
+        let (exe, title) = sys::game_info(game)?;
         let registered = self.games.registered.iter().find(|g| g.exe == exe).map(|g| g.name.clone()).filter(|n| !n.is_empty());
         let name = registered.or(Some(title).filter(|t| !t.is_empty())).unwrap_or_else(|| exe.clone());
         let seen = &mut self.overlay.seen;
         seen.retain(|g| g.exe != exe);
-        seen.insert(0, OverlayGame { exe, name });
+        seen.insert(0, OverlayGame { exe: exe.clone(), name });
         seen.truncate(8);
+        Some(exe)
     }
 
     /// Which programs are games for the watch: the games the overlay is
@@ -368,6 +414,21 @@ impl RustCord {
             rules.games.push(p.exe.clone());
         }
         rules
+    }
+
+    /// Whether a Go Live source (`voice::ScreenSource::id`) is a game's window:
+    /// the share then goes on in the window the game replaces it with.
+    pub(crate) fn shares_game(&self, source: &str) -> bool {
+        #[cfg(windows)]
+        {
+            let window = source.strip_prefix("window:").and_then(|id| id.parse::<u64>().ok());
+            window.is_some_and(|w| sys::is_game_window(w as isize, &self.overlay_rules().games))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = source;
+            false
+        }
     }
 
     fn overlay_rules_hash(&self) -> u64 {
@@ -388,6 +449,7 @@ impl RustCord {
                 self.overlay.unlocked = on;
                 if !on {
                     self.overlay.chat_closed = false;
+                    self.overlay.browse = None;
                 }
                 self.overlay.sent = None;
             }
@@ -427,6 +489,7 @@ impl RustCord {
             Action::OpenChat(channel) => {
                 self.overlay.chat = Some(channel);
                 self.overlay.chat_closed = false;
+                self.overlay.browse = None;
                 self.overlay.recent_chats.retain(|c| *c != channel);
                 self.overlay.recent_chats.insert(0, channel);
                 self.overlay.recent_chats.truncate(RECENT_CHATS);
@@ -438,7 +501,13 @@ impl RustCord {
             Action::CloseChat => {
                 self.overlay.chat = None;
                 self.overlay.chat_closed = true;
+                self.overlay.browse = None;
+                // (Closed, it doesn't come back once you play on.)
+                if std::mem::take(&mut self.voice_ui.prefs.overlay_widgets.chat.pinned) {
+                    self.voice_ui.changed();
+                }
             }
+            Action::Browse(at) => self.overlay.browse = at,
             Action::Dismiss(id) => self.overlay.notices.retain(|n| n.id != id),
             Action::OpenSettings => {
                 self.overlay.set_unlocked(false);
@@ -543,6 +612,13 @@ impl RustCord {
         self.overlay.chat.or(self.current_channel).filter(|c| self.store.channels.contains_key(c))
     }
 
+    /// That channel, while the chat is on screen: unlocked, or in game with
+    /// "Show window in game".
+    fn overlay_chat_shown(&self) -> Option<Id> {
+        let w = &self.voice_ui.prefs.overlay_widgets.chat;
+        self.overlay_chat_channel().filter(|_| self.overlay.unlocked || (w.on && w.pinned))
+    }
+
     /// A hash of everything the overlay shows.
     fn overlay_hash(&self) -> u64 {
         let mut h = std::hash::DefaultHasher::new();
@@ -557,6 +633,7 @@ impl RustCord {
             prefs.overlay_only_speaking,
             prefs.overlay_max_users,
             prefs.overlay_clickable,
+            prefs.overlay_chat_solid.to_bits(),
         )
             .hash(&mut h);
         for kind in crate::voice_call::OverlayWidgetKind::ALL {
@@ -576,7 +653,13 @@ impl RustCord {
                 self.overlay_member_ref(v.channel, user).hash(&mut h);
             }
         }
-        if let Some(channel) = self.overlay_chat_channel().filter(|_| self.overlay.unlocked) {
+        if let Some(at) = self.overlay.browse {
+            at.hash(&mut h);
+            for channel in self.nav_channels(at) {
+                (channel, self.store.is_unread(channel)).hash(&mut h);
+            }
+        }
+        if let Some(channel) = self.overlay_chat_shown() {
             channel.hash(&mut h);
             if let Some(list) = self.store.messages.get(&channel).map(|m| &m.list) {
                 list.len().hash(&mut h);
@@ -612,6 +695,7 @@ impl RustCord {
             Some(g) => self.store.members.get(&(g, user)).and_then(|m| m.nick.as_deref()).filter(|n| !n.is_empty()),
             None => self.store.friend_nickname(user).filter(|_| self.store.is_dm_channel(channel)),
         };
+        let nick = discord::looks::name(user).or(nick);
         let flags = self.store.voice_flags_in(channel, user);
         let (muted, deafened, streaming) =
             if me { (self.self_mute || self.self_deaf, self.self_deaf, self.go_live.as_ref().is_some_and(|g| g.channel == channel)) } else { (flags.muted, flags.deafened, flags.streaming) };
@@ -632,6 +716,9 @@ impl RustCord {
             clickable_regions: prefs.overlay_clickable,
             voice: None,
             chat: None,
+            chat_wanted: self.overlay.unlocked && !self.overlay.chat_closed,
+            chat_solid: (prefs.overlay_chat_solid / 100.0).clamp(0.0, 1.0),
+            browse: None,
             notices: self.overlay.notices.iter().cloned().collect(),
         };
         if let Some(v) = &self.voice {
@@ -666,11 +753,37 @@ impl RustCord {
                 connected,
             });
         }
-        // (The chat shows only while the overlay is unlocked.)
-        if let Some(channel) = self.overlay_chat_channel().filter(|_| self.overlay.unlocked) {
+        if let Some(channel) = self.overlay_chat_shown() {
+            // (On screen, so its messages aren't trimmed.)
+            self.store.touch_messages(channel);
             model.chat = Some(self.overlay_chat(channel));
         }
+        if let Some(at) = self.overlay.browse.filter(|_| self.overlay.unlocked) {
+            model.browse = Some(self.overlay_browse(at));
+        }
         model
+    }
+
+    /// The channels to pick one from: those of a server, or your direct messages.
+    fn overlay_browse(&mut self, at: Option<Id>) -> Browse {
+        let channels = self
+            .nav_channels(at)
+            .into_iter()
+            .filter_map(|id| {
+                let c = self.store.channels.get(&id)?;
+                let name = self.store.label(c);
+                Some((id, if at.is_some() { format!("#{name}") } else { name }, self.store.is_unread(id)))
+            })
+            .collect();
+        let order: Vec<Id> = self.store.guild_order.iter().copied().filter(|g| self.store.guilds.contains_key(g)).collect();
+        let guilds = order
+            .into_iter()
+            .map(|id| {
+                let (name, icon) = self.store.guilds.get(&id).map(|g| (g.guild.name.clone(), g.guild.icon_url(64))).unwrap_or_default();
+                BrowseGuild { id, name, icon: icon.map(|u| self.overlay_image(u, 64, false)) }
+            })
+            .collect();
+        Browse { at, guilds, channels }
     }
 
     fn overlay_chat(&mut self, channel: Id) -> Chat {
@@ -705,7 +818,7 @@ impl RustCord {
             line.avatar = Some(self.overlay_image(url, AVATAR_PX, true));
         }
         let recent = self.overlay.recent_chats.iter().filter_map(|id| self.store.channels.get(id).map(|c| (*id, self.store.label(c)))).collect();
-        Chat { channel, title, subtitle, placeholder, can_send, messages: lines, recent }
+        Chat { channel, guild, title, subtitle, placeholder, can_send, messages: lines, recent }
     }
 }
 
@@ -790,13 +903,8 @@ mod tests {
         assert_eq!(square.pixels[0].a(), 255);
     }
 
-    /// The overlay's frames as pictures: RUSTCORD_OVERLAY_SHOTS=<folder>
-    /// cargo test overlay_pictures -- --ignored writes PNGs of each state.
-    #[test]
-    #[ignore]
-    fn overlay_pictures() {
-        let Ok(dir) = std::env::var("RUSTCORD_OVERLAY_SHOTS") else { return };
-        let dir = std::path::PathBuf::from(dir);
+    /// A call, a chat and two notifications: every widget has something in it.
+    fn full_model(now: Instant) -> Model {
         let member =
             |id: u64, name: &str, speaking: bool, muted: bool, streaming: bool, me: bool| Member { id: Id(id << 22), name: name.into(), avatar: None, speaking, muted, deafened: false, streaming, me };
         let voice = Voice {
@@ -815,6 +923,7 @@ mod tests {
         let line = |id: u64, author: &str, text: &str, grouped: bool| Line { id: Id(id << 22), author: author.into(), avatar: None, time: "14:05".into(), text: text.into(), grouped };
         let chat = Chat {
             channel: Id(9),
+            guild: Some(Id(2)),
             title: "#general".into(),
             subtitle: Some("RustCord Test Bench".into()),
             placeholder: "Message #general".into(),
@@ -822,7 +931,6 @@ mod tests {
             messages: vec![line(1, "Kovanth", "anyone up for a round?", false), line(2, "Kovanth", "lobby's open", true), line(3, "Scynder", "give me five minutes, finishing a match", false)],
             recent: vec![],
         };
-        let now = Instant::now();
         let notices = vec![
             Notice { id: 1, kind: NoticeKind::Welcome, title: "Game Overlay".into(), body: String::new(), avatar: None, at: now },
             Notice {
@@ -834,7 +942,7 @@ mod tests {
                 at: now,
             },
         ];
-        let model = Model {
+        Model {
             keybind: shortcut_keys(0xc0, MOD_SHIFT),
             layout: OverlayLayout::default(),
             names: crate::voice_call::OverlayNames::Always,
@@ -844,14 +952,110 @@ mod tests {
             clickable_regions: true,
             voice: Some(voice),
             chat: Some(chat),
+            chat_wanted: true,
+            chat_solid: 0.6,
+            browse: None,
             notices,
-        };
+        }
+    }
+
+    /// Unlocked, a widget is dragged from anywhere on it that isn't a text box.
+    #[test]
+    fn widgets_are_dragged_from_anywhere_on_them() {
+        use crate::voice_call::OverlayWidget;
+        use egui::{pos2, vec2, Event, Modifiers, PointerButton, Pos2, Rect};
+        let now = Instant::now();
+        let model = full_model(now);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let mut stuck = Vec::new();
+        for kind in crate::voice_call::OverlayWidgetKind::ALL {
+            let place = |l: &OverlayLayout| -> OverlayWidget { *l.get(kind) };
+            let mut spots = 0;
+            // (One screen per spot: a drag moves the widget away.)
+            let spot = |at: Option<Pos2>| -> (Option<Rect>, bool) {
+                let ctx = egui::Context::default();
+                crate::style::install_fonts(&ctx);
+                ctx.style_mut(|s| s.interaction.selectable_labels = false);
+                let mut state = ui::State::default();
+                let mut moved = false;
+                let run = |events: Vec<Event>, state: &mut ui::State| {
+                    let raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+                    let image = |_: ImageKey| None;
+                    let input = ui::Input { model: &model, unlocked: true, image: &image, now, refused: false, fullscreen: false };
+                    let mut out = ui::Output::default();
+                    let _ = ctx.run(raw, |ctx| out = ui::show(ctx, state, &input));
+                    out.actions.iter().any(|a| matches!(a, Action::Layout(l) if place(l) != place(&model.layout)))
+                };
+                for _ in 0..4 {
+                    run(vec![], &mut state);
+                }
+                let rect = ctx.memory(|m| m.area_rect(egui::Id::new(("overlay_widget", kind as u8))));
+                if let Some(p) = at {
+                    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+                    let to = p + vec2(if p.x > 640.0 { -90.0 } else { 90.0 }, 40.0);
+                    run(vec![Event::PointerMoved(p)], &mut state);
+                    run(vec![button(p, true)], &mut state);
+                    run(vec![Event::PointerMoved(p + (to - p) * 0.5)], &mut state);
+                    run(vec![Event::PointerMoved(to)], &mut state);
+                    moved = run(vec![button(to, false)], &mut state);
+                }
+                (rect, moved)
+            };
+            let Some(rect) = spot(None).0 else { panic!("{kind:?} isn't on screen") };
+            for y in 1..8 {
+                for x in 1..8 {
+                    let p = pos2(rect.left() + rect.width() * x as f32 / 8.0, rect.top() + rect.height() * y as f32 / 8.0);
+                    spots += 1;
+                    if !spot(Some(p)).1 {
+                        stuck.push(format!("{kind:?} {x}/8 {y}/8"));
+                    }
+                }
+            }
+            println!("{kind:?} {rect:?}: {spots} spots, {} don't drag", stuck.iter().filter(|s| s.starts_with(&format!("{kind:?}"))).count());
+        }
+        assert!(stuck.is_empty(), "{stuck:?}");
+    }
+
+    /// The overlay's frames as pictures: RUSTCORD_OVERLAY_SHOTS=<folder>
+    /// cargo test overlay_pictures -- --ignored writes PNGs of each state.
+    #[test]
+    #[ignore]
+    fn overlay_pictures() {
+        let Ok(dir) = std::env::var("RUSTCORD_OVERLAY_SHOTS") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let now = Instant::now();
+        let model = full_model(now);
         let (w, h) = (1280usize, 720usize);
         // ("right": the voice widget dragged to the right edge, its rows lined up there.)
-        for (name, unlocked, panel) in [("locked", false, false), ("unlocked", true, false), ("panel", true, true), ("typing", true, false), ("right", true, false)] {
+        // ("pinned", "clear": the chat kept in game, also with nothing behind
+        // it; "browse", "none": picking a channel, and before that.)
+        for (name, unlocked, panel) in [
+            ("locked", false, false),
+            ("unlocked", true, false),
+            ("panel", true, true),
+            ("typing", true, false),
+            ("right", true, false),
+            ("pinned", false, false),
+            ("clear", false, false),
+            ("browse", true, false),
+            ("none", true, false),
+        ] {
             let mut model = model.clone();
-            if name == "right" {
-                model.layout.voice.right = true;
+            match name {
+                "right" => model.layout.voice.right = true,
+                "pinned" => model.layout.chat.pinned = true,
+                "clear" => {
+                    model.layout.chat.pinned = true;
+                    model.chat_solid = 0.0;
+                }
+                "browse" => {
+                    let guild = |id: u64, name: &str| BrowseGuild { id: Id(id), name: name.into(), icon: None };
+                    let channel = |id: u64, name: &str, unread| (Id(id), name.to_string(), unread);
+                    let channels = vec![channel(9, "#general", false), channel(10, "#looking-for-group", true), channel(11, "#a-channel-with-quite-a-long-name-that-has-to-be-cut", false)];
+                    model.browse = Some(Browse { at: Some(Id(2)), guilds: vec![guild(1, "Rust"), guild(2, "Test Bench"), guild(3, "Ökologie")], channels });
+                }
+                "none" => model.chat = None,
+                _ => {}
             }
             let ctx = egui::Context::default();
             crate::style::install_fonts(&ctx);

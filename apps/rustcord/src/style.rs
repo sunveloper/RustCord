@@ -96,6 +96,12 @@ fn laid_over(below: Color32, c: [u8; 4]) -> Color32 {
     Color32::from_rgb(mix(below.r(), c[0]), mix(below.g(), c[1]), mix(below.b(), c[2]))
 }
 
+/// A CSS theme's colour for cards (profiles, invites, embeds): its own for
+/// them, or its menus'.
+fn card_surface(p: &Palette) -> Option<[u8; 4]> {
+    p.get("surface_high").or_else(|| p.get("bg_floating"))
+}
+
 /// A see-through CSS theme's surfaces (straight alpha), as its rules paint
 /// them over its wallpaper (`rencord::theme::Translation::see_through`) or
 /// over the see-through window (`clear_window`).
@@ -134,6 +140,8 @@ pub struct Controls {
     pub border: Color32,
     /// The red label of a grey "critical" button (Disable Account).
     pub critical_text: Color32,
+    /// --text-brand, for Discord's own brand colour (see `brand_shade`).
+    pub brand_text: Color32,
 }
 
 /// Discord's code-block colours (its highlight.js theme, --text-code-*).
@@ -467,6 +475,7 @@ struct Tokens {
     notice_text: u32,
     control_border: f32,
     critical_text: u32,
+    brand_text: u32,
     /// --background-surface-highest, --border-normal's opacity,
     /// --icon-feedback-positive and the toasts' tint opacity.
     surface_highest: u32,
@@ -482,28 +491,28 @@ fn tokens(name: &str) -> Tokens {
             lowest: 0xf3f3f4, lower: 0xfbfbfb, low: 0xfbfbfb, surface_high: 0xffffff, surface_higher: 0xffffff,
             chat_input: 0xf7f7f8, text_default: 0x2e2e34, text_muted: 0x6d6f78, text_strong: 0x28282d,
             channels: 0x666872, interactive: 0x595a63, link: 0x006dd4, mod_normal: 0.16, mod_strong: 0.24, notice_bg: 0xc8ffd8, notice_text: 0x00461f,
-            control_border: 0.2, critical_text: 0xb92733,
+            control_border: 0.2, critical_text: 0xb92733, brand_text: 0x525fe0,
             surface_highest: 0xffffff, border_normal: 0.4, positive_icon: 0x01713a, toast_tint: 0.12,
         },
         "ash" => Tokens {
             lowest: 0x2c2d32, lower: 0x323339, low: 0x36373e, surface_high: 0x393a41, surface_higher: 0x3c3d45,
             chat_input: 0x393a41, text_default: 0xf3f3f4, text_muted: 0xabacb2, text_strong: 0xffffff,
             channels: 0x999aa1, interactive: 0xc5c6ca, link: 0x76aff6, mod_normal: 0.16, mod_strong: 0.2, notice_bg: 0x00431e, notice_text: 0xc1fcd1,
-            control_border: 0.04, critical_text: 0xffa09b,
+            control_border: 0.04, critical_text: 0xffa09b, brand_text: 0x94a8ff,
             surface_highest: 0x3f4048, border_normal: 0.2, positive_icon: 0x7ecb94, toast_tint: 0.2,
         },
         "onyx" => Tokens {
             lowest: 0x000000, lower: 0x000000, low: 0x000000, surface_high: 0x0a0a0c, surface_higher: 0x121214,
             chat_input: 0x101013, text_default: 0xd4d5d8, text_muted: 0x81828a, text_strong: 0xdcdcdf,
             channels: 0x7a7b83, interactive: 0x96979e, link: 0x2781e7, mod_normal: 0.2, mod_strong: 0.24, notice_bg: 0x001002, notice_text: 0x7ecb94,
-            control_border: 0.16, critical_text: 0xeb5f5e,
+            control_border: 0.16, critical_text: 0xeb5f5e, brand_text: 0x6374f4,
             surface_highest: 0x17181b, border_normal: 0.24, positive_icon: 0x41a063, toast_tint: 0.12,
         },
         _ => Tokens {
             lowest: 0x121214, lower: 0x1a1a1e, low: 0x202024, surface_high: 0x242429, surface_higher: 0x28282d,
             chat_input: 0x222327, text_default: 0xefeff1, text_muted: 0x96979e, text_strong: 0xfbfbfb,
             channels: 0x81828a, interactive: 0xabacb2, link: 0x4d96ee, mod_normal: 0.16, mod_strong: 0.2, notice_bg: 0x002b0e, notice_text: 0x99e0ad,
-            control_border: 0.04, critical_text: 0xf87e7a,
+            control_border: 0.04, critical_text: 0xf87e7a, brand_text: 0x798df9,
             surface_highest: 0x2c2d32, border_normal: 0.2, positive_icon: 0x5eb479, toast_tint: 0.12,
         },
     }
@@ -554,7 +563,7 @@ impl Theme {
             bg_message: Color32::TRANSPARENT,
             card: None,
             syntax: Syntax::for_theme(name),
-            controls: Controls { hover: modc(k.mod_normal), active: modc(k.mod_strong), border: modc(k.control_border), critical_text: rgb(k.critical_text) },
+            controls: Controls { hover: modc(k.mod_normal), active: modc(k.mod_strong), border: modc(k.control_border), critical_text: rgb(k.critical_text), brand_text: rgb(k.brand_text) },
             toast: ToastColors {
                 surface: rgb(k.surface_highest),
                 border: modc(k.border_normal),
@@ -840,6 +849,9 @@ impl Theme {
             header_primary, header_secondary, interactive_normal, interactive_hover,
             interactive_active, interactive_muted, text_link, accent, danger, bg_message
         );
+        if let Some(c) = card_surface(p) {
+            t.surface_high = laid_over(t.surface_high, c);
+        }
         t.card = get("bg_card");
         t
     }
@@ -869,7 +881,9 @@ impl Theme {
         self.input_bg = laid_over(self.bg_primary, g.input);
         if let Some(c) = p.get("bg_floating") {
             self.bg_floating = laid_over(self.bg_primary, c);
-            self.surface_high = self.bg_floating;
+        }
+        if let Some(c) = card_surface(p) {
+            self.surface_high = laid_over(self.bg_primary, c);
         }
         self.theme_glass = Some(g);
         self
@@ -917,7 +931,10 @@ impl Theme {
         // shows a blurred preview or nothing, never a circle.
         v.image_loading_spinners = false;
         ctx.set_visuals(v);
-        ctx.style_mut(|s| s.spacing.menu_margin = egui::Margin::symmetric(12.0, 8.0));
+        ctx.style_mut(|s| {
+            s.spacing.menu_margin = egui::Margin::symmetric(12.0, 8.0);
+            s.spacing.scroll = crate::ui::scroll::thin_bar();
+        });
         // For widgets drawn without a theme at hand (the dropdowns' rows).
         ctx.data_mut(|d| d.insert_temp(crate::ui::select::theme_id(), self.clone()));
     }
@@ -1055,7 +1072,7 @@ fn windows_fonts() -> std::path::PathBuf {
 /// RustCord's built-in font, Hanken Grotesk (OFL, sized to take gg sans'
 /// room: fonts/hanken-grotesk/build.py): regular, medium, semibold, bold,
 /// italic and bold italic, in the order of `discord_fonts::GG_SANS`.
-const HANKEN_GROTESK: [&[u8]; 6] = [
+pub static HANKEN_GROTESK: [&[u8]; 6] = [
     include_bytes!("../fonts/hanken-grotesk/HankenGrotesk-Regular.ttf"),
     include_bytes!("../fonts/hanken-grotesk/HankenGrotesk-Medium.ttf"),
     include_bytes!("../fonts/hanken-grotesk/HankenGrotesk-SemiBold.ttf"),
@@ -1510,8 +1527,10 @@ const SYSTEM_FALLBACKS: &[(&str, &str, bool)] = if cfg!(windows) {
         ("apple-symbols", "/System/Library/Fonts/Apple Symbols.ttf", false),
         ("hiragino-sans-gb", "/System/Library/Fonts/Hiragino Sans GB.ttc", false),
         ("apple-sd-gothic-neo", "/System/Library/Fonts/AppleSDGothicNeo.ttc", false),
-        // Thai.
-        ("thonburi", "/System/Library/Fonts/Thonburi.ttc", false),
+        // Thai: among the supplemental fonts on current macOS (#566), next to
+        // the others on some older ones.
+        ("thonburi", "/System/Library/Fonts/Supplemental/Thonburi.ttc", false),
+        ("thonburi-older", "/System/Library/Fonts/Thonburi.ttc", false),
     ]
 } else {
     &[]
@@ -1790,7 +1809,9 @@ fn add_theme_fonts(fonts: &mut FontDefinitions, theme: &ThemeFont) {
         let Some(family) = family else { continue };
         for (egui_family, weight, italic) in uses {
             let face = family.nearest(*weight, *italic);
-            let key = format!("theme:{}#{}", face.path.display(), face.index);
+            // (A variable font is there once for each weight.)
+            let drawn = face.weights.map(|_| face.drawn_weight(*weight));
+            let key = format!("theme:{}#{}@{}", face.path.display(), face.index, drawn.unwrap_or_default());
             if !fonts.font_data.contains_key(&key) {
                 let Some(mut data) = font_file(&face.path) else { continue };
                 // (egui can't draw a face it can't read: it would panic.)
@@ -1798,6 +1819,7 @@ fn add_theme_fonts(fonts: &mut FontDefinitions, theme: &ThemeFont) {
                     continue;
                 }
                 data.index = face.index;
+                data.weight = drawn;
                 fonts.font_data.insert(key.clone(), data);
             }
             fonts.families.entry(egui_family.clone()).or_default().insert(0, key);
@@ -2130,6 +2152,27 @@ mod tests {
         assert_eq!(g.bg_primary, super::rgb(0x202020));
     }
 
+    /// Cards (the profile popout, the account card, the DM profile) follow a
+    /// CSS theme, see-through or not (#564): its colour for them, else its
+    /// menus', else the base's own.
+    #[test]
+    fn cards_follow_the_css_theme() {
+        use super::{rgb, Theme};
+        let cards = |css: &str| {
+            let p = rencord::theme::translate(css).palette;
+            let solid = Theme::from_palette("dark", &p);
+            let glass = solid.clone().with_theme_glass(&p, [32, 32, 32]);
+            (solid.surface_high, glass.surface_high, solid.bg_floating)
+        };
+        let (menus, both) = (rgb(0x1e1e2e), rgb(0x313244));
+        assert_eq!(cards(":root { --background-floating: #1e1e2e; }"), (menus, menus, menus));
+        assert_eq!(cards(":root { --background-surface-high: #1e1e2e; }"), (menus, menus, menus));
+        assert_eq!(cards(":root { --background-floating: #1e1e2e; --background-surface-high: #313244; }"), (both, both, menus));
+        assert_eq!(cards(".menu_M3qk4j { background: #1e1e2e } .user-profile-popout { background: #313244 }").0, both, "the popout's class rule");
+        let own = Theme::preset("dark").surface_high;
+        assert_eq!(cards(":root { --background-primary: #101010; }").0, own, "left alone");
+    }
+
     /// A theme's own accent gets shades of itself: a red accent hovers a
     /// darker red and its brand text is a lighter red.
     #[test]
@@ -2160,12 +2203,41 @@ mod tests {
         assert!(missing.is_empty(), "no font for {missing}");
     }
 
+    /// Thai letters, vowels, tone marks and digits have a font on a Mac,
+    /// where Thonburi isn't in the same folder on every version (#566).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn thai_has_a_font() {
+        let ctx = eframe::egui::Context::default();
+        ctx.set_fonts(super::font_definitions(&Default::default(), None));
+        let _ = ctx.run(Default::default(), |_| {});
+        let missing: String = "สวัสดีครับน้ำที่๑๒๓".chars().filter(|c| !ctx.fonts(|f| f.has_glyph(&FontId::proportional(16.0), *c))).collect();
+        assert!(missing.is_empty(), "no font for {missing}");
+    }
+
     /// Hinting makes letters a whole number of pixels tall, as Chrome draws
+    /// A variable font (every weight in one file) is drawn in the weight
+    /// asked for, hinted too: bold came out regular.
+    #[test]
+    #[cfg(windows)]
+    fn a_variable_font_is_hinted_in_its_weight() {
+        use eframe::egui::epaint::text::hinted::Hinted;
+        // (Windows 10 and 11 come with it.)
+        let Ok(file) = std::fs::read(r"C:\Windows\Fonts\bahnschrift.ttf") else { return };
+        let file: &'static [u8] = file.leak();
+        let ink = |weight| {
+            let hinted = Hinted::new(file, 0, 16.0, Some(weight)).expect("Bahnschrift carries hinting");
+            hinted.raster(hinted.glyph_id('n').unwrap(), 1.0).unwrap().coverage.iter().sum::<f32>()
+        };
+        let (regular, bold) = (ink(400), ink(700));
+        assert!(bold > regular * 1.2, "{regular} regular, {bold} bold");
+    }
+
     /// Discord's text: Journal's x-height at 16 px is 9 px (8.66 px unhinted).
     #[test]
     fn hinted_letters_fill_whole_pixels() {
         use eframe::egui::epaint::text::hinted::Hinted;
-        let hinted = Hinted::new(include_bytes!("../fonts/dns/dns16-Journal.ttf"), 0, 16.0).expect("Journal carries hinting");
+        let hinted = Hinted::new(include_bytes!("../fonts/dns/dns16-Journal.ttf"), 0, 16.0, None).expect("Journal carries hinting");
         let x = hinted.raster(hinted.glyph_id('x').unwrap(), 1.0).unwrap();
         assert_eq!((x.min_y, x.height), (-9, 9));
     }

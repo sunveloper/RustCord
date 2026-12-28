@@ -351,7 +351,7 @@ impl RustCord {
                 if ours {
                     self.draft_sync.copies.insert(uri.clone(), f.path.clone());
                 }
-                list.push(PendingUpload { name: f.name.clone(), description: String::new(), spoiler: f.name.starts_with("SPOILER_"), data, size: f.size, is_image: f.is_image, uri });
+                list.push(PendingUpload { name: f.name.clone(), description: String::new(), spoiler: f.name.starts_with("SPOILER_"), anonymise: None, data, size: f.size, is_image: f.is_image, uri });
             }
             files += list.len();
             if !list.is_empty() {

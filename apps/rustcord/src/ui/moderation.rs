@@ -12,7 +12,7 @@
 use super::button::Look as Btn;
 use crate::app::RustCord;
 use crate::i18n::{tr, trf};
-use crate::store::Store;
+use crate::store::{RoleRank, Store};
 use crate::style::{bold, bold_font, icon, icon_font, medium, overlay, POPOUT_SHADOW, Theme};
 use discord::model::{channel_kind, permissions, Channel, Id, User};
 use eframe::egui::{
@@ -175,7 +175,9 @@ enum Pick {
     Mention,
     Message,
     AddNote,
+    FakeMessage,
     FriendNickname,
+    Look,
     Volume(f32, bool),
     StreamVolume(f32, bool),
     LocalMute,
@@ -194,6 +196,7 @@ enum Pick {
     Kick,
     Ban,
     CopyId,
+    CopyUrl,
     ModView,
     Transfer,
 }
@@ -344,7 +347,7 @@ fn text_box(ui: &mut Ui, t: &Theme, id: egui::Id, text: &mut String, hint: &str,
 }
 
 /// A row of pill choices (timeout lengths, prune days); returns the one clicked.
-fn pills<T: Copy + PartialEq>(ui: &mut Ui, t: &Theme, choices: &[(T, &str)], selected: T) -> Option<T> {
+pub(super) fn pills<T: Copy + PartialEq>(ui: &mut Ui, t: &Theme, choices: &[(T, &str)], selected: T) -> Option<T> {
     let mut picked = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
@@ -730,8 +733,16 @@ impl RustCord {
         for (tag, op) in std::mem::take(&mut self.moderation.pending) {
             match self.api_take(&tag) {
                 None => self.moderation.pending.push((tag, op)),
-                Some(Ok(v)) => self.mod_done(op, v),
-                Some(Err(e)) => self.mod_failed(op, e),
+                Some(answer) => {
+                    // (It may have waited its turn: what Discord does about it comes after this.)
+                    if matches!(op, Op::Block { .. }) {
+                        self.did_risky(super::lock_window::Risky::Block);
+                    }
+                    match answer {
+                        Ok(v) => self.mod_done(op, v),
+                        Err(e) => self.mod_failed(op, e),
+                    }
+                }
             }
         }
     }
@@ -975,7 +986,7 @@ impl RustCord {
     /// Whether the role hierarchy lets you hand out `role` (managed roles and
     /// ones not below your highest never).
     pub(crate) fn mod_can_give(&self, guild: Id, role: &discord::model::Role) -> bool {
-        role.id != guild && !role.managed && (role.position as i64) < self.store.my_top_role(guild) && self.store.has_perm(guild, permissions::MANAGE_ROLES)
+        role.id != guild && !role.managed && RoleRank::of(role) < self.store.my_top_role(guild) && self.store.has_perm(guild, permissions::MANAGE_ROLES)
     }
 
     /// Change someone's member object in the Members page's search results.
@@ -1013,8 +1024,7 @@ impl RustCord {
             return true;
         }
         let theirs = self.store.members.get(&(guild, user)).map(|m| m.roles.as_slice()).unwrap_or(&[]);
-        let top = gs.guild.roles.iter().filter(|r| theirs.contains(&r.id)).map(|r| r.position as i64).max().unwrap_or(0);
-        self.store.my_top_role(guild) > top
+        self.store.my_top_role(guild) > RoleRank::highest(&gs.guild.roles, theirs)
     }
 
     /// Administrators can't be timed out (Discord refuses).
@@ -1081,7 +1091,7 @@ impl RustCord {
             let top = self.store.my_top_role(g);
             let mut v: Vec<_> = gs.guild.roles.iter().filter(|r| r.id != g).collect();
             v.sort_by_key(|r| (std::cmp::Reverse(r.position), r.id));
-            v.into_iter().map(|r| (r.id, r.name.clone(), r.color, mine.contains(&r.id), !r.managed && (r.position as i64) < top)).collect()
+            v.into_iter().map(|r| (r.id, r.name.clone(), r.color, mine.contains(&r.id), !r.managed && RoleRank::of(r) < top)).collect()
         } else {
             Vec::new()
         };
@@ -1102,10 +1112,14 @@ impl RustCord {
                 if !is_me {
                     rows.item(ui, None, "Message", false, Pick::Message);
                     rows.item(ui, None, "Add Note", false, Pick::AddNote);
+                    if self.rencord.enabled(rencord::plugins::fake_message::ID).is_some() {
+                        rows.item(ui, None, "Fake Message", false, Pick::FakeMessage);
+                    }
                     if let Some(label) = nickname_row {
                         rows.item(ui, None, label, false, Pick::FriendNickname);
                     }
                 }
+                rows.item(ui, None, super::person_look::LABEL, false, Pick::Look);
                 if in_my_call {
                     rows.group();
                     if is_me {
@@ -1114,17 +1128,17 @@ impl RustCord {
                         rows.begin(ui);
                         let top = ui.cursor().top();
                         let mut v = volume;
-                        let (changed, done) = super::voice_menu::slider_row(ui, rows.t, egui::Id::new(("member_menu_volume", uid.0)), "User Volume", &mut v, 200.0);
+                        let (changed, done) = super::voice_menu::slider_row(ui, rows.t, egui::Id::new(("member_menu_volume", uid.0)), "User Volume", &mut v, f32::from(voice::volume_limit()));
                         let slider = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
-                        rows.other_hovered |= ui.rect_contains_pointer(slider);
+                        rows.other_hovered |= eframe::pointer_over(ui, slider);
                         if changed || done {
                             rows.pick = Some(Pick::Volume(v, done));
                         }
                         if let Some(mut v) = stream_volume {
                             let top = ui.cursor().top();
-                            let (changed, done) = super::voice_menu::slider_row(ui, rows.t, egui::Id::new(("member_menu_stream_volume", uid.0)), "Stream Volume", &mut v, 200.0);
+                            let (changed, done) = super::voice_menu::slider_row(ui, rows.t, egui::Id::new(("member_menu_stream_volume", uid.0)), "Stream Volume", &mut v, f32::from(voice::volume_limit()));
                             let slider = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
-                            rows.other_hovered |= ui.rect_contains_pointer(slider);
+                            rows.other_hovered |= eframe::pointer_over(ui, slider);
                             if changed || done {
                                 rows.pick = Some(Pick::StreamVolume(v, done));
                             }
@@ -1190,6 +1204,9 @@ impl RustCord {
                 }
                 rows.group();
                 rows.item(ui, Some(icon::ID), "Copy User ID", false, Pick::CopyId);
+                if self.rencord.enabled(rencord::plugins::copy_user_urls::ID).is_some() {
+                    rows.item(ui, Some(icon::LINK), "Copy User URL", false, Pick::CopyUrl);
+                }
             });
         });
         ctx.move_to_top(area.response.layer_id);
@@ -1291,16 +1308,17 @@ impl RustCord {
         }
     }
 
-    /// Block `user`, or unblock them.
-    pub(crate) fn set_blocked(&mut self, user: Id, on: bool) {
+    /// Block `user`, or unblock them. `location`: where the click was, as
+    /// Discord's client names it (see [`RustCord::relationship`]).
+    pub(crate) fn set_blocked(&mut self, user: Id, on: bool, location: &'static str) {
         self.social_own(user);
-        let path = format!("/users/@me/relationships/{user}");
+        self.did_risky(super::lock_window::Risky::Block);
         let name = self.store.users.get(&user).map(|u| crate::streamer::name(u).into_owned()).unwrap_or_default();
-        if on {
-            self.mod_send(Op::Block { on, name }, Method::PUT, path, Some(json!({ "type": 2 })), "");
-        } else {
-            self.mod_send(Op::Block { on, name }, Method::DELETE, path, None, "");
-        }
+        self.moderation.seq += 1;
+        let tag = format!("mod:{}", self.moderation.seq);
+        self.api_pending.insert(tag.clone());
+        self.backend.send(crate::backend::Command::Block { tag: tag.clone(), user, on, location });
+        self.moderation.pending.push((tag, Op::Block { on, name }));
     }
 
     /// Carry out a menu row.
@@ -1323,7 +1341,12 @@ impl RustCord {
             Pick::Message => self.open_dm_with(uid, String::new()),
             // The full profile holds the note ("Only visible to you").
             Pick::AddNote => self.open_full_profile(user, Some(g)),
+            Pick::FakeMessage => match self.viewport_channel().or(self.current_channel) {
+                Some(ch) => self.open_fake_modal(ch, Some(user), crate::ui::fake_message_ui::FakeMode::Message),
+                None => self.toast(tr("Open a channel first."), true),
+            },
             Pick::FriendNickname => self.open_friend_nickname(uid),
+            Pick::Look => self.open_person_look(user),
             Pick::Volume(v, done) => self.set_user_volume(uid, v, done),
             Pick::StreamVolume(v, done) => self.set_watch_volume(uid, v / 100.0, done),
             Pick::LocalMute => self.toggle_local_mute(uid),
@@ -1339,7 +1362,7 @@ impl RustCord {
                 let nick = self.store.members.get(&(g, uid)).and_then(|m| m.nick.clone()).unwrap_or_default();
                 self.moderation.dialog = Some(Dialog::Nickname { guild: g, user, nick });
             }
-            Pick::Block(on) => self.set_blocked(uid, on),
+            Pick::Block(on) => self.set_blocked(uid, on, "GuildChannelUserContextMenu"),
             Pick::Role(role, add) => self.mod_set_role(g, uid, role, add),
             Pick::ServerMute(on) => self.mod_send(Op::Quiet("change their server mute"), Method::PATCH, member, Some(json!({ "mute": on })), ""),
             Pick::ServerDeaf(on) => self.mod_send(Op::Quiet("change their server deafen"), Method::PATCH, member, Some(json!({ "deaf": on })), ""),
@@ -1360,6 +1383,7 @@ impl RustCord {
             Pick::Kick => self.moderation.dialog = Some(Dialog::Kick { guild: g, user, reason: String::new() }),
             Pick::Ban => self.moderation.dialog = Some(Dialog::Ban { guild: g, user, reason: None, other: String::new(), history: 3600, history_open: false, error: false }),
             Pick::CopyId => self.ctx.copy_text(uid.to_string()),
+            Pick::CopyUrl => self.ctx.copy_text(rencord::plugins::copy_user_urls::profile_url(uid)),
             Pick::ModView => self.open_mod_view(g, user),
             Pick::Transfer => self.moderation.dialog = Some(Dialog::Transfer { guild: g, user, ack: false }),
         }

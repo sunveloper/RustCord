@@ -708,8 +708,11 @@ mod tests {
             width: 1280,
             height: 720,
             fps: 30,
+            native: (1280, 720),
+            share: true,
             cursor: true,
             audio: false,
+            follow: false,
         }
     }
 

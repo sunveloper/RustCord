@@ -96,6 +96,7 @@ pub struct State {
 
     /// track ime state
     has_sent_ime_enabled: bool,
+    ime_draft: ImeDraft,
 
     #[cfg(feature = "accesskit")]
     accesskit: Option<accesskit_winit::Adapter>,
@@ -138,6 +139,7 @@ impl State {
             pointer_touch_id: None,
 
             has_sent_ime_enabled: false,
+            ime_draft: ImeDraft::None,
 
             #[cfg(feature = "accesskit")]
             accesskit: None,
@@ -189,6 +191,11 @@ impl State {
         self.clipboard.set(text);
     }
 
+    /// RustCord: where the pointer is in the window, in points.
+    pub fn pointer_pos(&self) -> Option<egui::Pos2> {
+        self.pointer_pos_in_points
+    }
+
     /// Returns [`false`] or the last value that [`Window::set_ime_allowed()`] was called with, used for debouncing.
     pub fn allow_ime(&self) -> bool {
         self.allow_ime
@@ -229,6 +236,12 @@ impl State {
         crate::profile_function!();
 
         self.egui_input.time = Some(self.start_time.elapsed().as_secs_f64());
+
+        clear_emptied_ime_draft(
+            &mut self.egui_input.events,
+            &mut self.has_sent_ime_enabled,
+            &mut self.ime_draft,
+        );
 
         // On Windows, a minimized window will have 0 width and height.
         // See: https://github.com/rust-windowing/winit/issues/208
@@ -332,39 +345,12 @@ impl State {
                 if cfg!(target_os = "linux") {
                     linux_ime_event(&mut self.egui_input.events, &mut self.has_sent_ime_enabled, ime);
                 } else {
-                    // on Mac even Cmd-C is pressed during ime, a `c` is pushed to Preedit.
-                    // So no need to check is_mac_cmd.
-                    //
-                    // How winit produce `Ime::Enabled` and `Ime::Disabled` differs in MacOS
-                    // and Windows.
-                    //
-                    // - On Windows, before and after each Commit will produce an Enable/Disabled
-                    // event.
-                    // - On MacOS, only when user explicit enable/disable ime. No Disabled
-                    // after Commit.
-                    //
-                    // We use input_method_editor_started to manually insert CompositionStart
-                    // between Commits.
-                    match ime {
-                        winit::event::Ime::Enabled => {
-                            self.ime_event_enable();
-                        }
-                        winit::event::Ime::Preedit(text, Some(_cursor)) => {
-                            self.ime_event_enable();
-                            self.egui_input
-                                .events
-                                .push(egui::Event::Ime(egui::ImeEvent::Preedit(text.clone())));
-                        }
-                        winit::event::Ime::Commit(text) => {
-                            self.egui_input
-                                .events
-                                .push(egui::Event::Ime(egui::ImeEvent::Commit(text.clone())));
-                            self.ime_event_disable();
-                        }
-                        winit::event::Ime::Disabled | winit::event::Ime::Preedit(_, None) => {
-                            self.ime_event_disable();
-                        }
-                    };
+                    desktop_ime_event(
+                        &mut self.egui_input.events,
+                        &mut self.has_sent_ime_enabled,
+                        &mut self.ime_draft,
+                        ime,
+                    );
                 }
 
                 EventResponse {
@@ -504,22 +490,6 @@ impl State {
         }
     }
 
-    pub fn ime_event_enable(&mut self) {
-        if !self.has_sent_ime_enabled {
-            self.egui_input
-                .events
-                .push(egui::Event::Ime(egui::ImeEvent::Enabled));
-            self.has_sent_ime_enabled = true;
-        }
-    }
-
-    pub fn ime_event_disable(&mut self) {
-        self.egui_input
-            .events
-            .push(egui::Event::Ime(egui::ImeEvent::Disabled));
-        self.has_sent_ime_enabled = false;
-    }
-
     pub fn on_mouse_motion(&mut self, delta: (f64, f64)) {
         let delta = Vec2 {
             x: delta.0 as f32,
@@ -618,9 +588,21 @@ impl State {
                 });
             }
         } else {
-            self.egui_input
+            // RustCord: only the last of several moves in a row counts, but
+            // for one with a button held: the furthest tells a drag from a
+            // click.
+            let input = &mut self.egui_input;
+            let held = input
                 .events
-                .push(egui::Event::PointerMoved(pos_in_points));
+                .iter()
+                .any(|e| matches!(e, egui::Event::PointerButton { .. }))
+                || self
+                    .egui_ctx
+                    .input_for(input.viewport_id, |i| i.pointer.any_down());
+            match input.events.last_mut() {
+                Some(egui::Event::PointerMoved(last)) if !held => *last = pos_in_points,
+                _ => input.events.push(egui::Event::PointerMoved(pos_in_points)),
+            }
         }
     }
 
@@ -736,7 +718,7 @@ impl State {
             state,
 
             location: _, // e.g. is it on the numpad?
-            repeat: _,   // egui will figure this out for us
+            repeat,      // RustCord: for pastes (else egui will figure this out for us)
             ..
         } = event;
 
@@ -773,13 +755,8 @@ impl State {
                     return;
                 } else if is_paste_command(self.egui_input.modifiers, active_key) {
                     let contents = self.clipboard.get().map(|c| c.replace("\r\n", "\n")).unwrap_or_default();
-                    // RustCord: off Windows, a paste with no text on the clipboard
-                    // (a picture, files) is still reported, as an empty paste, so
-                    // the app can read the clipboard itself; text boxes ignore an
-                    // empty paste. Windows watches the keys instead.
-                    if !contents.is_empty() || !cfg!(windows) {
-                        self.egui_input.events.push(egui::Event::Paste(contents));
-                    }
+                    let pasted = paste_events(contents, self.egui_input.modifiers, *repeat);
+                    self.egui_input.events.extend(pasted);
                     return;
                 }
             }
@@ -869,8 +846,20 @@ impl State {
         if let Some(ime) = ime {
             let pixels_per_point = pixels_per_point(&self.egui_ctx, window);
             let ime_rect_px = pixels_per_point * ime.rect;
+            // RustCord: the pointer's moves and the wheel say nothing about
+            // the text box; Windows takes a while to be told of its place.
             if self.ime_rect_px != Some(ime_rect_px)
-                || self.egui_ctx.input(|i| !i.events.is_empty())
+                || self.egui_ctx.input(|i| {
+                    i.events.iter().any(|e| {
+                        !matches!(
+                            e,
+                            egui::Event::PointerMoved(_)
+                                | egui::Event::MouseMoved(_)
+                                | egui::Event::MouseWheel { .. }
+                                | egui::Event::PointerGone
+                        )
+                    })
+                })
             {
                 self.ime_rect_px = Some(ime_rect_px);
                 crate::profile_scope!("set_ime_cursor_area");
@@ -894,7 +883,7 @@ impl State {
             if let Some(mut update) = accesskit_update {
                 crate::profile_scope!("accesskit");
                 accesskit.update_if_active(|| {
-                    sanitize_accesskit_focus(&mut update);
+                    focus_a_node_in_the_tree(&mut update);
                     update
                 });
             }
@@ -1057,6 +1046,25 @@ fn is_paste_command(modifiers: egui::Modifiers, keycode: egui::Key) -> bool {
     keycode == egui::Key::Paste
         || (modifiers.command && keycode == egui::Key::V)
         || (cfg!(target_os = "windows") && modifiers.shift && keycode == egui::Key::Insert)
+}
+
+/// RustCord: what a paste key going down reports: the clipboard's text, if it
+/// has any, and before that an empty paste, which text boxes ignore and which
+/// tells the app to look for files or a picture on the clipboard itself. No empty
+/// one for Ctrl + Shift + V (that asks for the text alone), with Alt, or while the
+/// key is held (a picture is pasted once).
+///
+/// Said here, as the key goes down: Windows' clipboard history (Win + V) presses
+/// Ctrl + V and lets go of it again before the app draws a frame.
+fn paste_events(
+    text: String,
+    modifiers: egui::Modifiers,
+    repeat: bool,
+) -> impl Iterator<Item = egui::Event> {
+    let text_only = modifiers.alt || (modifiers.command && modifiers.shift) || repeat;
+    let everything = (!text_only).then(String::new);
+    let text = Some(text).filter(|text| !text.is_empty());
+    everything.into_iter().chain(text).map(egui::Event::Paste)
 }
 
 fn translate_mouse_button(button: winit::event::MouseButton) -> Option<egui::PointerButton> {
@@ -1909,6 +1917,107 @@ mod profiling_scopes {
     pub(crate) use profile_scope;
 }
 
+/// What the input method's unconfirmed text in the text field is doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImeDraft {
+    /// There is none.
+    None,
+    /// It is in the text field.
+    Shown,
+    /// It was emptied, and the text field hasn't been told: a commit may
+    /// still replace it.
+    Emptied,
+}
+
+fn ime_enable(events: &mut Vec<egui::Event>, has_sent_enabled: &mut bool) {
+    if !*has_sent_enabled {
+        events.push(egui::Event::Ime(egui::ImeEvent::Enabled));
+        *has_sent_enabled = true;
+    }
+}
+
+fn ime_disable(events: &mut Vec<egui::Event>, has_sent_enabled: &mut bool) {
+    events.push(egui::Event::Ime(egui::ImeEvent::Disabled));
+    *has_sent_enabled = false;
+}
+
+/// Takes unconfirmed text that was emptied, not confirmed, out of the text
+/// field. (Disabled alone leaves it there as if it had been typed.)
+fn clear_emptied_ime_draft(
+    events: &mut Vec<egui::Event>,
+    has_sent_enabled: &mut bool,
+    draft: &mut ImeDraft,
+) {
+    if *draft == ImeDraft::Emptied {
+        events.push(egui::Event::Ime(egui::ImeEvent::Preedit(String::new())));
+        ime_disable(events, has_sent_enabled);
+        *draft = ImeDraft::None;
+    }
+}
+
+/// Windows and macOS.
+fn desktop_ime_event(
+    events: &mut Vec<egui::Event>,
+    has_sent_enabled: &mut bool,
+    draft: &mut ImeDraft,
+    ime: &winit::event::Ime,
+) {
+    use egui::{Event, ImeEvent};
+    use winit::event::Ime;
+
+    // winit sends the same empty preedit when Backspace or Escape empties the
+    // unconfirmed text and right before it commits. Which of the two it was
+    // shows in the next event, or in there being none before the next frame
+    // (winit sends the commit straight after it).
+    // Clearing in both cases could leave a confirmed word in twice, if a click
+    // had moved the caret away from the unconfirmed text.
+    if *draft == ImeDraft::Emptied {
+        match ime {
+            Ime::Preedit(text, None) if text.is_empty() => return,
+            Ime::Commit(text) if !text.is_empty() => ime_disable(events, has_sent_enabled),
+            _ => clear_emptied_ime_draft(events, has_sent_enabled, draft),
+        }
+    }
+
+    // on Mac even Cmd-C is pressed during ime, a `c` is pushed to Preedit.
+    // So no need to check is_mac_cmd.
+    //
+    // How winit produce `Ime::Enabled` and `Ime::Disabled` differs in MacOS
+    // and Windows.
+    //
+    // - On Windows, before and after each Commit will produce an Enable/Disabled
+    // event.
+    // - On MacOS, only when user explicit enable/disable ime. No Disabled
+    // after Commit.
+    //
+    // We use has_sent_enabled to manually insert CompositionStart
+    // between Commits.
+    match ime {
+        Ime::Enabled => ime_enable(events, has_sent_enabled),
+        Ime::Preedit(text, Some(_cursor)) => {
+            ime_enable(events, has_sent_enabled);
+            events.push(Event::Ime(ImeEvent::Preedit(text.clone())));
+            *draft = if text.is_empty() {
+                ImeDraft::None
+            } else {
+                ImeDraft::Shown
+            };
+        }
+        Ime::Preedit(text, None) if text.is_empty() && *draft == ImeDraft::Shown => {
+            *draft = ImeDraft::Emptied;
+        }
+        Ime::Commit(text) => {
+            events.push(Event::Ime(ImeEvent::Commit(text.clone())));
+            ime_disable(events, has_sent_enabled);
+            *draft = ImeDraft::None;
+        }
+        Ime::Disabled | Ime::Preedit(_, None) => {
+            ime_disable(events, has_sent_enabled);
+            *draft = ImeDraft::None;
+        }
+    }
+}
+
 // Linux enables the input method for the whole focus session. Forwarding
 // that immediately would suppress navigation and Backspace (egui#5008).
 fn linux_ime_event(events: &mut Vec<egui::Event>, active: &mut bool, ime: &winit::event::Ime) {
@@ -1946,9 +2055,72 @@ fn linux_ime_event(events: &mut Vec<egui::Event>, active: &mut bool, ime: &winit
     }
 }
 
+/// Keep an update's focus on a node the update has. egui names whatever has
+/// keyboard focus, node or not: a widget `request_focus` was called for in a
+/// pass that doesn't draw it (egui keeps that focus for a pass), or an id
+/// that is in use but isn't a focusable widget. AccessKit panics on a focus
+/// that isn't in its tree ("Focused id is not in the node list"), so with a
+/// screen reader or any other accessibility client attached, RustCord
+/// closed. Until the focus has a node it is the window, as it is when nothing
+/// has it.
+#[cfg(feature = "accesskit")]
+fn focus_a_node_in_the_tree(update: &mut accesskit::TreeUpdate) {
+    let Some(tree) = &update.tree else { return };
+    if !update.nodes.iter().any(|(id, _)| *id == update.focus) {
+        update.focus = tree.root;
+    }
+}
+
+#[cfg(all(test, feature = "accesskit"))]
+mod accesskit_focus_tests {
+    use super::focus_a_node_in_the_tree;
+
+    /// One frame of an egui app that asks for focus on `focused` and draws
+    /// the widgets `draw` does: the tree update egui makes of it.
+    fn frame(focused: egui::Id, mut draw: impl FnMut(&mut egui::Ui)) -> egui::accesskit::TreeUpdate {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            ctx.memory_mut(|m| m.request_focus(focused));
+            egui::CentralPanel::default().show(ctx, |ui| draw(ui));
+        });
+        output.platform_output.accesskit_update.expect("accesskit is on")
+    }
+
+    /// Focus asked for a widget that isn't drawn this frame (a channel's
+    /// message box, while the channel is still opening): the update must not
+    /// name it, or AccessKit panics. The window has the focus meanwhile.
+    #[test]
+    fn focus_on_a_widget_not_drawn_yet_falls_back_to_the_window() {
+        let mut update = frame(egui::Id::new("not drawn yet"), |ui| {
+            ui.label("a channel");
+        });
+        // What AccessKit panics on: egui's update names a focus it has no node for.
+        assert!(!update.nodes.iter().any(|(id, _)| *id == update.focus));
+        focus_a_node_in_the_tree(&mut update);
+        let root = update.tree.as_ref().expect("egui sends the tree every frame").root;
+        assert_eq!(update.focus, root);
+        assert!(update.nodes.iter().any(|(id, _)| *id == update.focus));
+    }
+
+    /// A focused widget that is drawn keeps the focus.
+    #[test]
+    fn focus_on_a_drawn_widget_stays() {
+        let id = egui::Id::new("message box");
+        let mut text = String::new();
+        let mut update = frame(id, |ui| {
+            ui.add(egui::TextEdit::singleline(&mut text).id(id));
+        });
+        let before = update.focus;
+        focus_a_node_in_the_tree(&mut update);
+        assert_eq!(update.focus, before);
+        assert_ne!(update.focus, update.tree.as_ref().expect("egui sends the tree every frame").root);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::linux_ime_event;
+    use super::{clear_emptied_ime_draft, desktop_ime_event, linux_ime_event, paste_events, ImeDraft};
     use egui::{Event, ImeEvent};
     use winit::event::Ime;
 
@@ -2171,44 +2343,148 @@ mod tests {
         assert_eq!(text, "é não peça àğİşçãê你");
     }
 
-    #[cfg(feature = "accesskit")]
-    #[test]
-    fn accesskit_focus_missing_from_nodes_falls_back_to_root() {
-        use super::{accesskit, sanitize_accesskit_focus};
-        let root = accesskit::NodeId(1);
-        let present = accesskit::NodeId(2);
-        let missing = accesskit::NodeId(99);
-        let make_update = |focus| accesskit::TreeUpdate {
-            nodes: vec![
-                (root, accesskit::NodeBuilder::new(accesskit::Role::Window).build()),
-                (present, accesskit::NodeBuilder::new(accesskit::Role::Button).build()),
-            ],
-            tree: Some(accesskit::Tree::new(root)),
-            focus,
-        };
-
-        let mut bad = make_update(missing);
-        sanitize_accesskit_focus(&mut bad);
-        assert_eq!(bad.focus, root);
-
-        let mut good = make_update(present);
-        sanitize_accesskit_focus(&mut good);
-        assert_eq!(good.focus, present);
+    /// A focused text field on Windows or macOS. Each call to `frame` is one
+    /// frame with the input method's events since the last one.
+    struct Desktop {
+        ctx: egui::Context,
+        text: String,
+        enabled: bool,
+        draft: ImeDraft,
     }
-}
 
-#[cfg(feature = "accesskit")]
-fn sanitize_accesskit_focus(update: &mut accesskit::TreeUpdate) {
-    let Some(root) = update.tree.as_ref().map(|t| t.root) else {
-        return;
-    };
-    if update.focus != root && !update.nodes.iter().any(|(id, _)| *id == update.focus) {
-        log::debug!(
-            "op=accesskit_focus_fallback missing_focus={} root={} nodes={}",
-            update.focus.0,
-            root.0,
-            update.nodes.len()
+    impl Desktop {
+        fn new() -> Self {
+            let mut field = Self {
+                ctx: egui::Context::default(),
+                text: String::new(),
+                enabled: false,
+                draft: ImeDraft::None,
+            };
+            field.run(vec![]);
+            field
+        }
+
+        fn run(&mut self, events: Vec<Event>) {
+            let raw = egui::RawInput { focused: true, events, ..Default::default() };
+            let _ = self.ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let id = egui::Id::new("desktop_ime_test");
+                    ui.add(egui::TextEdit::singleline(&mut self.text).id(id)).request_focus();
+                });
+            });
+        }
+
+        fn frame(&mut self, ime: &[Ime]) -> Vec<Event> {
+            let mut events = Vec::new();
+            for ime in ime {
+                desktop_ime_event(&mut events, &mut self.enabled, &mut self.draft, ime);
+            }
+            // As take_egui_input does.
+            clear_emptied_ime_draft(&mut events, &mut self.enabled, &mut self.draft);
+            self.run(events.clone());
+            events
+        }
+    }
+
+    fn preedit(text: &str) -> Ime {
+        Ime::Preedit(text.into(), Some((text.len(), text.len())))
+    }
+
+    fn emptied() -> Ime {
+        Ime::Preedit(String::new(), None)
+    }
+
+    #[test]
+    fn backspace_on_the_last_unconfirmed_character_deletes_it() {
+        // Everything winit can send on Windows (with and without the first
+        // message, together or a frame apart), then macOS.
+        let ends: [&[&[Ime]]; 4] = [
+            &[&[emptied(), emptied(), Ime::Commit(String::new()), Ime::Disabled]],
+            &[&[emptied()], &[emptied(), Ime::Commit(String::new()), Ime::Disabled]],
+            &[&[emptied(), Ime::Commit(String::new()), Ime::Disabled]],
+            &[&[emptied()]],
+        ];
+        for end in ends {
+            let mut field = Desktop::new();
+            field.run(vec![Event::Text("ab".into())]);
+            field.frame(&[Ime::Enabled, preedit("か")]);
+            field.frame(&[preedit("あ")]);
+            assert_eq!(field.text, "abあ");
+            for frame in end {
+                field.frame(frame);
+            }
+            assert_eq!(field.text, "ab", "{end:?}");
+            // The next word composes as usual.
+            field.frame(&[Ime::Enabled, preedit("い")]);
+            assert_eq!(field.text, "abい");
+            field.frame(&[emptied(), Ime::Commit("胃".into()), Ime::Disabled]);
+            assert_eq!(field.text, "ab胃");
+        }
+    }
+
+    #[test]
+    fn confirming_sends_the_same_events_as_before() {
+        let mut field = Desktop::new();
+        field.frame(&[Ime::Enabled, preedit("あい")]);
+        let events = field.frame(&[emptied(), Ime::Commit("愛".into()), Ime::Disabled]);
+        assert_eq!(field.text, "愛");
+        assert_eq!(
+            events,
+            [
+                Event::Ime(ImeEvent::Disabled),
+                Event::Ime(ImeEvent::Commit("愛".into())),
+                Event::Ime(ImeEvent::Disabled),
+                Event::Ime(ImeEvent::Disabled),
+            ]
         );
-        update.focus = root;
+        // Confirming one word by typing the next (one message on Windows).
+        field.frame(&[Ime::Enabled, preedit("か")]);
+        field.frame(&[emptied(), Ime::Commit("可".into()), preedit("き")]);
+        assert_eq!(field.text, "愛可き");
+        field.frame(&[emptied(), Ime::Commit("木".into())]);
+        assert_eq!(field.text, "愛可木");
+    }
+
+    #[test]
+    fn an_empty_preedit_with_nothing_unconfirmed_leaves_the_text_alone() {
+        let mut field = Desktop::new();
+        field.run(vec![Event::Text("abc".into())]);
+        let all = egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        field.run(vec![all]);
+        assert_eq!(field.frame(&[emptied()]), [Event::Ime(ImeEvent::Disabled)]);
+        assert_eq!(field.text, "abc");
+    }
+
+    #[test]
+    fn a_paste_key_says_whether_a_picture_may_come() {
+        let events = |text: &str, modifiers, repeat| {
+            paste_events(text.into(), modifiers, repeat).collect::<Vec<_>>()
+        };
+        let paste = |text: &str| Event::Paste(text.into());
+        let (ctrl, shift, alt) =
+            (egui::Modifiers::COMMAND, egui::Modifiers::SHIFT, egui::Modifiers::ALT);
+        assert_eq!(events("", ctrl, false), [paste("")]);
+        assert_eq!(events("abc", ctrl, false), [paste(""), paste("abc")]);
+        // Shift + Insert.
+        assert_eq!(events("", shift, false), [paste("")]);
+        // The text alone: Ctrl + Shift + V, Ctrl + Alt + V, and a key held down.
+        for (modifiers, repeat) in [(ctrl | shift, false), (ctrl | alt, false), (ctrl, true)] {
+            assert_eq!(events("", modifiers, repeat), []);
+            assert_eq!(events("abc", modifiers, repeat), [paste("abc")]);
+        }
+    }
+
+    #[test]
+    fn switching_the_input_method_off_keeps_the_unconfirmed_text() {
+        let mut field = Desktop::new();
+        field.frame(&[Ime::Enabled, preedit("あ")]);
+        field.frame(&[Ime::Disabled]);
+        assert_eq!(field.text, "あ");
     }
 }

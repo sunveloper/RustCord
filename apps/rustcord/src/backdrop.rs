@@ -33,6 +33,8 @@ pub enum Material {
     /// Settings → Appearance → Window Transparency: what is behind the
     /// window, blurred or as it is. Not among a theme's choices.
     Blurred,
+    /// Blurred less.
+    Soft,
     Clear,
 }
 
@@ -47,6 +49,7 @@ impl Material {
             Material::Mica => "Mica",
             Material::MicaAlt => "Mica Alt",
             Material::Blurred => "Blurred",
+            Material::Soft => "Soft",
             Material::Clear => "Clear",
         }
     }
@@ -57,6 +60,7 @@ impl Material {
             Material::Mica => "mica",
             Material::MicaAlt => "mica-alt",
             Material::Blurred => "blurred",
+            Material::Soft => "soft",
             Material::Clear => "clear",
         }
     }
@@ -69,8 +73,8 @@ impl Material {
             (Material::Mica, false) => [243, 243, 243],
             (Material::MicaAlt, true) => [10, 10, 10],
             (Material::MicaAlt, false) => [218, 218, 218],
-            (Material::Acrylic | Material::Blurred | Material::Clear, true) => [44, 44, 44],
-            (Material::Acrylic | Material::Blurred | Material::Clear, false) => [249, 249, 249],
+            (Material::Acrylic | Material::Blurred | Material::Soft | Material::Clear, true) => [44, 44, 44],
+            (Material::Acrylic | Material::Blurred | Material::Soft | Material::Clear, false) => [249, 249, 249],
         }
     }
 }
@@ -116,7 +120,7 @@ pub fn set(hwnd: isize, on: bool, dark: bool, unfocused: bool, material: Materia
                 Material::Acrylic => DWMSBT_TRANSIENTWINDOW,
                 Material::Mica => DWMSBT_MAINWINDOW,
                 Material::MicaAlt => DWMSBT_TABBEDWINDOW,
-                Material::Blurred | Material::Clear => DWMSBT_NONE,
+                Material::Blurred | Material::Soft | Material::Clear => DWMSBT_NONE,
             };
             if !attribute(DWMWA_SYSTEMBACKDROP_TYPE, backdrop) && backdrop != DWMSBT_NONE {
                 return false;
@@ -141,6 +145,8 @@ pub fn set(hwnd: isize, on: bool, dark: bool, unfocused: bool, material: Materia
             // fails, the system backdrop stays.
             if material == Material::Blurred {
                 accent(hwnd, Accent::Blur { dark });
+            } else if material == Material::Soft {
+                accent(hwnd, Accent::Soft);
             } else if unfocused && material == Material::Acrylic && accent(hwnd, Accent::Acrylic { dark }) {
                 attribute(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE);
             } else {
@@ -159,6 +165,33 @@ pub fn set(hwnd: isize, on: bool, dark: bool, unfocused: bool, material: Materia
     }
 }
 
+/// Sets the see-through window's dark or light tint again where something
+/// else changed it: the backdrop would go dark behind a light theme's dark
+/// text (#581). Returns whether it had changed.
+#[cfg(windows)]
+pub fn keep_tint(hwnd: isize, dark: bool) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+    let (hwnd, which) = (hwnd as HWND, DWMWA_USE_IMMERSIVE_DARK_MODE as u32);
+    let (mut now, wanted) = (dark as i32, dark as i32);
+    // SAFETY: the window is RustCord's own, alive while it draws, and the
+    // attribute is a BOOL.
+    unsafe {
+        let read = DwmGetWindowAttribute(hwnd, which, (&mut now as *mut i32).cast(), 4) >= 0;
+        let changed = read && (now != 0) != dark;
+        // (Set where it can't be read, too: setting it to what it is does nothing.)
+        if changed || !read {
+            DwmSetWindowAttribute(hwnd, which, (&wanted as *const i32).cast(), 4);
+        }
+        changed
+    }
+}
+
+#[cfg(not(windows))]
+pub fn keep_tint(_hwnd: isize, _dark: bool) -> bool {
+    false
+}
+
 /// Off Windows a window is see-through only if it was made so when RustCord
 /// started (see `main`), and nothing here blurs what is behind it.
 #[cfg(not(windows))]
@@ -166,7 +199,7 @@ pub static MADE_TRANSPARENT: std::sync::atomic::AtomicBool = std::sync::atomic::
 
 #[cfg(not(windows))]
 pub fn set(_hwnd: isize, on: bool, _dark: bool, _unfocused: bool, material: Material) -> bool {
-    on && matches!(material, Material::Blurred | Material::Clear) && MADE_TRANSPARENT.load(std::sync::atomic::Ordering::Relaxed)
+    on && matches!(material, Material::Blurred | Material::Soft | Material::Clear) && MADE_TRANSPARENT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Gives the window its system menu back, or takes it away.
@@ -254,6 +287,9 @@ enum Accent {
     Acrylic { dark: bool },
     /// Blurred, hardly tinted: the theme's own colours lie over it.
     Blur { dark: bool },
+    /// Windows 10's older blur, with a smaller radius and no tint. (Neither
+    /// takes a radius: these two are all the strengths Windows has.)
+    Soft,
 }
 
 /// Sets the window accent through `SetWindowCompositionAttribute`: user32
@@ -283,6 +319,8 @@ fn accent(hwnd: windows_sys::Win32::Foundation::HWND, effect: Accent) -> bool {
     /// `ACCENT_DISABLED`, `ACCENT_ENABLE_ACRYLICBLURBEHIND`.
     const DISABLED: u32 = 0;
     const ACRYLIC: u32 = 4;
+    /// `ACCENT_ENABLE_BLURBEHIND`.
+    const BLUR_BEHIND: u32 = 3;
     /// About as much tint as Windows' own Acrylic puts over what is behind
     /// (its dark or light grey at 60 %); RustCord's panels add their own.
     const DARK_TINT: u32 = 0x9920_2020;
@@ -290,6 +328,7 @@ fn accent(hwnd: windows_sys::Win32::Foundation::HWND, effect: Accent) -> bool {
 
     let (state, tint) = match effect {
         Accent::Off => (DISABLED, 0),
+        Accent::Soft => (BLUR_BEHIND, 0),
         Accent::Acrylic { dark } => (ACRYLIC, if dark { DARK_TINT } else { LIGHT_TINT }),
         // (A tint of nothing at all would switch the blur off.)
         Accent::Blur { dark } => (ACRYLIC, 0x2600_0000 | (if dark { DARK_TINT } else { LIGHT_TINT }) & 0x00FF_FFFF),

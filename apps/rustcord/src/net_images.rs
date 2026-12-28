@@ -279,7 +279,7 @@ impl ImageLoader for FastImages {
     }
 
     fn load(&self, ctx: &egui::Context, uri: &str, hint: SizeHint) -> ImageLoadResult {
-        let web = uri.starts_with("https://");
+        let web = uri.starts_with("https://") || uri.starts_with(crate::ui::person_look::SCHEME);
         // The player's frames aren't this loader's. (A GIF is: its first frame.)
         let video_frame = crate::video::split_frame_uri(uri).is_some();
         if !web || video_frame {
@@ -462,6 +462,37 @@ impl LruTextures {
     }
 }
 
+/// A playing clip has moved on to frame `idx` (see `video::show_pictures`):
+/// writes it into the textures that show the clip.
+pub fn show_picture(clip: &str, idx: usize, image: impl FnOnce() -> Arc<egui::ColorImage>) {
+    let Some(textures) = TEXTURES.get() else { return };
+    let mut cache = textures.cache.lock().expect("textures");
+    let mut behind: Vec<_> = cache.iter_mut().filter(|((uri, _), tex)| uri == clip && tex.frame.is_some_and(|f| f != idx)).collect();
+    if behind.is_empty() {
+        return;
+    }
+    let image = image();
+    for ((_, options), tex) in &mut behind {
+        tex.put(image.clone(), *options);
+        tex.frame = Some(idx);
+        (tex.used, tex.seen) = (Instant::now(), Instant::now());
+    }
+}
+
+impl Texture {
+    /// A clip's next picture.
+    fn put(&mut self, image: Arc<egui::ColorImage>, options: egui::TextureOptions) {
+        // Same size (every frame of a clip is): write into the texture's
+        // memory instead of having the GPU allocate it anew ~30 times a
+        // second per clip.
+        if self.handle.size() == image.size {
+            self.handle.set_partial([0, 0], image, options);
+        } else {
+            self.handle.set(image, options);
+        }
+    }
+}
+
 impl TextureLoader for LruTextures {
     fn id(&self) -> &str {
         egui::generate_loader_id!(LruTextures)
@@ -506,14 +537,7 @@ impl TextureLoader for LruTextures {
                     let mut cache = self.cache.lock().expect("textures");
                     match cache.get_mut(&key) {
                         Some(tex) => {
-                            // Same size (every frame of a clip is): write into
-                            // the texture's memory instead of having the GPU
-                            // allocate it anew ~30 times a second per clip.
-                            if tex.handle.size() == image.size {
-                                tex.handle.set_partial([0, 0], image, options);
-                            } else {
-                                tex.handle.set(image, options);
-                            }
+                            tex.put(image, options);
                             tex.frame = frame;
                             Ok(TexturePoll::Ready { texture: SizedTexture::from_handle(&tex.handle) })
                         }
@@ -653,6 +677,16 @@ fn read_file(path: &std::path::Path) -> Option<Arc<[u8]>> {
     Some(buf)
 }
 
+/// Earlier avatars are cache-only. Never fall back to a download on a miss.
+pub(crate) fn cached_avatar(url: &str) -> Option<Arc<[u8]>> {
+    if let Some(Entry::Ready(bytes, _, _)) = FILES.get()?.lock().ok()?.get(url) {
+        return Some(bytes.clone());
+    }
+    let file = FETCHER.get()?.disk.as_ref()?.join(disk_name(url));
+    if file.metadata().ok()?.len() > 512 * 1024 { return None; }
+    read_file(&file)
+}
+
 /// The disk cache's folder (under RustCord's cache folder).
 const DISK_DIR: &str = "img-v2";
 
@@ -685,6 +719,9 @@ const CALL_OFF_CHECK: Duration = Duration::from_millis(25);
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn fetch_uncached(url: &str, deadline: Instant, cancelled: &dyn Fn() -> bool) -> Option<Arc<[u8]>> {
     let url = without_fragment(url);
+    if let Some(own) = crate::ui::person_look::file_of(url) {
+        return read_file(&own);
+    }
     // (Never plain http, as for every picture.)
     if !url.starts_with("https://") {
         return None;
@@ -911,8 +948,10 @@ impl BytesLoader for NetImages {
     }
 
     fn load(&self, ctx: &egui::Context, uri: &str) -> BytesLoadResult {
+        // A picture of your own for somebody is a file of RustCord's.
+        let own = crate::ui::person_look::file_of(uri);
         // (Never plain http: anyone on the network could read or swap the picture.)
-        if !uri.starts_with("https://") {
+        if own.is_none() && !uri.starts_with("https://") {
             return Err(LoadError::NotSupported);
         }
         let uri = without_fragment(uri);
@@ -935,7 +974,8 @@ impl BytesLoader for NetImages {
         let disk = self.disk.clone();
         self.runtime.spawn(async move {
             // On disk from an earlier run? Then no download at all.
-            let file = disk.as_ref().filter(|_| keep_on_disk(&url)).map(|d| d.join(disk_name(&url)));
+            let is_own = own.is_some();
+            let file = own.or_else(|| disk.as_ref().filter(|_| keep_on_disk(&url)).map(|d| d.join(disk_name(&url))));
             if let Some(f) = file.clone() {
                 let read = tokio::task::spawn_blocking(move || read_file(&f)).await.ok().flatten();
                 if let Some(bytes) = read.filter(|b| !b.is_empty()) {
@@ -947,6 +987,13 @@ impl BytesLoader for NetImages {
                     ctx.request_repaint();
                     return;
                 }
+            }
+            if is_own {
+                if let Ok(mut c) = cache.lock() {
+                    c.insert(url, Entry::Failed("the file is gone".into(), Instant::now()));
+                }
+                ctx.request_repaint();
+                return;
             }
             let _permit = permits.acquire_owned().await;
             // Forgotten while it waited its turn (its popout closed, the

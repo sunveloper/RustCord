@@ -23,8 +23,13 @@ pub struct AudioSettings {
     pub output_device: Option<String>,
     /// Microphone gain, `0.0..=1.0` (Discord's Microphone Volume).
     pub input_volume: f32,
+    /// Manual gain in dB, counted by the meter and send gate.
+    pub microphone_boost: f32,
     /// Playback gain, `0.0..=2.0` (Discord's Speaker Volume).
     pub output_volume: f32,
+    /// Category gains, before the master speaker volume.
+    pub voices: f32,
+    pub streams: f32,
     /// RNNoise noise suppression on the microphone ("Voice Isolation"); off is "Studio":
     /// the microphone as it is.
     pub voice_isolation: bool,
@@ -54,7 +59,10 @@ impl Default for AudioSettings {
             input_device: None,
             output_device: None,
             input_volume: 1.0,
+            microphone_boost: 0.0,
             output_volume: 1.0,
+            voices: 1.0,
+            streams: 1.0,
             voice_isolation: false,
             echo_cancellation: false,
             automatic_gain_control: false,
@@ -73,7 +81,10 @@ static LISTEN: AtomicBool = AtomicBool::new(false);
 static DEVICES: Mutex<(Option<String>, Option<String>)> = Mutex::new((None, None));
 /// Bumped when a chosen device changes, so the worker only reopens on real changes.
 static DEVICE_REVISION: AtomicU64 = AtomicU64::new(0);
+static BOOST_GAIN: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static INPUT_GAIN: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static VOICES: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static STREAMS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static OUTPUT_GAIN: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static ISOLATION: AtomicBool = AtomicBool::new(false);
 static ECHO_CANCELLATION: AtomicBool = AtomicBool::new(false);
@@ -96,7 +107,11 @@ pub fn set_audio_settings(settings: &AudioSettings) {
             1.0
         }
     };
+    let db = if settings.microphone_boost.is_finite() { settings.microphone_boost.clamp(0.0, 24.0) } else { 0.0 };
+    BOOST_GAIN.store(10.0f32.powf(db / 20.0).to_bits(), Ordering::Release);
     INPUT_GAIN.store(gain(settings.input_volume, 1.0).to_bits(), Ordering::Release);
+    VOICES.store(gain(settings.voices, 1.0).to_bits(), Ordering::Release);
+    STREAMS.store(gain(settings.streams, 1.0).to_bits(), Ordering::Release);
     OUTPUT_GAIN.store(gain(settings.output_volume, 2.0).to_bits(), Ordering::Release);
     ISOLATION.store(settings.voice_isolation, Ordering::Release);
     ECHO_CANCELLATION.store(settings.echo_cancellation, Ordering::Release);
@@ -130,7 +145,10 @@ pub fn audio_settings() -> AudioSettings {
         input_device,
         output_device,
         input_volume: input_gain(),
+        microphone_boost: 20.0 * f32::from_bits(BOOST_GAIN.load(Ordering::Acquire)).log10(),
         output_volume: output_gain(),
+        voices: voices(),
+        streams: streams(),
         voice_isolation: ISOLATION.load(Ordering::Acquire),
         echo_cancellation: ECHO_CANCELLATION.load(Ordering::Acquire),
         automatic_gain_control: GAIN_CONTROL.load(Ordering::Acquire),
@@ -163,8 +181,23 @@ pub fn set_video_hardware_acceleration(on: bool) {
     VIDEO_HARDWARE.store(on, Ordering::Release);
 }
 
-pub(crate) fn video_hardware_acceleration() -> bool {
+/// Whether "Video Hardware Acceleration" is on.
+pub fn video_hardware_acceleration() -> bool {
     VIDEO_HARDWARE.load(Ordering::Acquire)
+}
+
+/// Whether the application takes [`crate::PixelLayout::Nv12`].
+static NV12: AtomicBool = AtomicBool::new(false);
+
+/// Whether the application shows [`crate::PixelLayout::Nv12`] pictures. Decoded ones are then
+/// handed over as they are: turning them into RGBA is most of the work of a watched stream
+/// that is decoded on the GPU, and takes nearly three times the memory. Off unless asked for.
+pub fn set_takes_nv12(takes: bool) {
+    NV12.store(takes, Ordering::Release);
+}
+
+pub(crate) fn takes_nv12() -> bool {
+    NV12.load(Ordering::Acquire)
 }
 
 /// "Fix Frozen Fullscreen Games" (on unless turned off).
@@ -240,6 +273,12 @@ pub(crate) fn listen_to_mic() -> bool {
 pub(crate) fn input_gain() -> f32 {
     f32::from_bits(INPUT_GAIN.load(Ordering::Acquire))
 }
+pub(crate) fn voices() -> f32 {
+    f32::from_bits(VOICES.load(Ordering::Acquire))
+}
+pub(crate) fn streams() -> f32 {
+    f32::from_bits(STREAMS.load(Ordering::Acquire))
+}
 pub(crate) fn output_gain() -> f32 {
     f32::from_bits(OUTPUT_GAIN.load(Ordering::Acquire))
 }
@@ -252,9 +291,9 @@ pub(crate) fn wanted_devices() -> (Option<String>, Option<String>) {
 }
 
 /// Scale a frame in place (skipped at unity gain).
-pub(crate) fn scale(frame: &mut Frame, gain: f32) {
+pub(crate) fn scale(samples: &mut [f32], gain: f32) {
     if gain != 1.0 {
-        for sample in frame.iter_mut() {
+        for sample in samples {
             *sample *= gain;
         }
     }
@@ -348,6 +387,12 @@ impl Processing {
             self.transient = 0;
         }
         scale(frame, input_gain());
+        let boost = f32::from_bits(BOOST_GAIN.load(Ordering::Acquire));
+        if boost > 1.0 {
+            for sample in frame {
+                *sample = crate::limiter::soft(*sample * boost);
+            }
+        }
         raised
     }
 
@@ -360,7 +405,7 @@ impl Processing {
 /// Energy in the strongest 2.5 ms, low-frequency fraction and pitch evidence.
 /// Average groups of twelve samples for a 4 kHz pitch search. Compare both
 /// halves' energy together so a dying resonance scores below a steady vowel.
-fn voice_features(frame: &Frame) -> (f32, f32, bool) {
+pub(crate) fn voice_features(frame: &Frame) -> (f32, f32, bool) {
     let mut signal = [0.0; 80];
     let mut energy = 0.0;
     let mut strongest = 0.0f32;
@@ -391,7 +436,34 @@ fn voice_features(frame: &Frame) -> (f32, f32, bool) {
         }
         2.0 * cross > 0.6 * power
     });
-    (strongest / energy, low / (12.0 * energy), periodic)
+    // A thump rings at a pitch, but not a voice's.
+    (strongest / energy, low / (12.0 * energy), periodic && !rumble(&signal))
+}
+
+/// Whether a frame (at 4 kHz) has more than three times as much energy below some 175 Hz as
+/// above. Typing shakes a microphone that stands on the desk, and each thump rings at 60 to
+/// 120 Hz: pitched and low like a vowel, and RNNoise calls it speech too. A voice, a deep
+/// one as well, has more of its energy in the overtones than that leaves.
+fn rumble(signal: &[f32; 80]) -> bool {
+    use std::f32::consts::TAU;
+    let offset = signal.iter().sum::<f32>() / 80.0;
+    // A Hann window, so that a loud 100 Hz doesn't spill over into the rest.
+    let windowed: [f32; 80] = std::array::from_fn(|i| (signal[i] - offset) * (0.5 - 0.5 * (TAU * (i as f32 + 0.5) / 80.0).cos()));
+    // The energy at 0, 50, 100 and 150 Hz. All but 0 Hz have a mirror image above 2 kHz that
+    // the energy of the whole frame includes (Parseval), so they count double.
+    let below: f32 = (0..4u8)
+        .map(|bin| {
+            let (mut re, mut im) = (0.0, 0.0);
+            for (i, value) in windowed.iter().enumerate() {
+                let (sin, cos) = (TAU * f32::from(bin) * i as f32 / 80.0).sin_cos();
+                re += value * cos;
+                im += value * sin;
+            }
+            (re * re + im * im) * if bin == 0 { 1.0 } else { 2.0 }
+        })
+        .sum();
+    let all = 80.0 * windowed.iter().map(|value| value * value).sum::<f32>();
+    below > 0.75 * all
 }
 
 /// Fraction of the energy left after predicting each sample from the previous
@@ -515,6 +587,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn manual_boost_counts_for_the_gate_and_limits_peaks() {
+        let _serial = test_serial();
+        let mut processing = Processing::default();
+        let mut frame = [0.01; 960];
+        let before = crate::activity::level_db(&frame);
+        set_audio_settings(&AudioSettings {
+            microphone_boost: 12.0, automatic_gain_control: false, echo_cancellation: false,
+            voice_isolation: false, ..Default::default()
+        });
+        assert_eq!(processing.apply(&mut frame), 0.0);
+        assert!((crate::activity::level_db(&frame) - before - 12.0).abs() < 0.01);
+        frame.fill(-0.9);
+        processing.apply(&mut frame);
+        assert!(frame.iter().all(|s| *s > -1.0 && *s < -0.9));
+        set_audio_settings(&AudioSettings::default());
+    }
+
+    #[test]
     fn preferences_round_trip_and_clamp() {
         let _serial = test_serial();
         let before = device_revision();
@@ -522,7 +612,10 @@ mod tests {
             input_device: Some("wasapi:mic".into()),
             output_device: None,
             input_volume: 3.0,
+            microphone_boost: 32.0,
             output_volume: f32::NAN,
+            voices: 0.75,
+            streams: -1.0,
             voice_isolation: true,
             echo_cancellation: true,
             automatic_gain_control: true,
@@ -532,6 +625,8 @@ mod tests {
             stream_attenuation: 7.0,
         });
         let now = audio_settings();
+        assert!((now.microphone_boost - 24.0).abs() < 0.001);
+        assert_eq!((now.voices, now.streams), (0.75, 0.0));
         assert!(now.listen_to_mic && now.echo_cancellation);
         assert_eq!(now.input_sensitivity_db, -80.0);
         assert_eq!(now.input_device.as_deref(), Some("wasapi:mic"));
@@ -633,6 +728,61 @@ mod tests {
         }
         ISOLATION.store(false, Ordering::Release);
         assert!(sent && voiced >= 9, "onset sent: {sent}, voiced frames: {voiced}");
+    }
+
+    /// Frames of three seconds the gate would open on (Voice Isolation's verdict).
+    fn speech_frames(mut sample: impl FnMut(usize) -> f32) -> usize {
+        let _serial = test_serial();
+        ISOLATION.store(true, Ordering::Release);
+        let mut processing = Processing::default();
+        let mut seed = 1u32;
+        let count = (0..150)
+            .filter(|n| {
+                let mut frame: Frame = std::array::from_fn(|i| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    // A quiet room, at about -65 dBFS.
+                    sample(n * 960 + i) + seed as i32 as f32 / i32::MAX as f32 * 0.001
+                });
+                processing.apply(&mut frame);
+                processing.isolation_speech() == Some(true)
+            })
+            .count();
+        ISOLATION.store(false, Ordering::Release);
+        count
+    }
+
+    /// Typing on a desk the microphone stands on: each stroke is a thump at some 90 Hz that
+    /// rings for a while, pitched and low like a voice, but with next to nothing above it.
+    #[test]
+    fn typing_that_shakes_the_desk_is_not_speech() {
+        let frames = speech_frames(|i| {
+            let t = (i % 8_160) as f32 / 48_000.0;
+            let phase = t * std::f32::consts::TAU;
+            0.08 * (92.0 * phase).sin() * (-t / 0.06).exp() + 0.004 * (184.0 * phase).sin() * (-t / 0.03).exp()
+        });
+        assert!(frames <= 3, "thumps taken for a voice in {frames} of 150 frames");
+    }
+
+    /// Vowels of 240 ms with pauses of 60 ms, by a deep voice (90 Hz, its strongest part).
+    fn deep_voice(i: usize) -> f32 {
+        let t = i as f32 / 48_000.0;
+        let phase = t * std::f32::consts::TAU * 90.0;
+        let vowel = if t % 0.3 < 0.24 { 1.0 } else { 0.0 };
+        let overtones = [1.0, 0.7, 0.6, 0.5, 0.5, 0.4, 0.3, 0.2, 0.1, 0.1];
+        0.05 * vowel * overtones.iter().zip(1u8..).map(|(level, n)| level * (f32::from(n) * phase).sin()).sum::<f32>()
+    }
+
+    #[test]
+    fn a_deep_voice_is_speech() {
+        let frames = speech_frames(deep_voice);
+        assert!(frames >= 100, "a voice in only {frames} of 150 frames");
+    }
+
+    /// Some sound cards add a constant offset. It is no sound, so it doesn't make a voice a thump.
+    #[test]
+    fn a_voice_on_an_offset_is_speech() {
+        let frames = speech_frames(|i| deep_voice(i) + 0.1);
+        assert!(frames >= 100, "a voice in only {frames} of 150 frames");
     }
 
     #[test]

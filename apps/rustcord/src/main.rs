@@ -1,14 +1,23 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ansi;
 mod accounts;
 mod apex;
 mod app;
 mod app_links;
+mod backup;
+mod battery;
+mod box_map;
 mod cache;
+mod channels;
 mod clipboard;
 mod i18n;
+mod keybinds;
+mod music_rich_presence;
 mod quest_video;
+mod quiet;
 mod registry;
+mod release_notes;
 mod rgb;
 mod rpc;
 mod rtc_regions;
@@ -22,15 +31,21 @@ mod voice_call;
 mod voice_message;
 mod camera;
 mod golive;
+mod gpu_use;
 mod audio;
 mod autostart;
 mod backdrop;
 mod backend;
+mod better_sessions;
 mod browser_locale;
 mod compress;
 mod dates;
 mod decompress;
+mod bad_domains;
+mod deep_links;
+mod safe_mode;
 mod demo;
+mod desktop_icon;
 mod drafts;
 mod diagnostics;
 mod discord_fonts;
@@ -38,6 +53,7 @@ mod emoji;
 mod emoji_data;
 mod features;
 mod games;
+mod live_picture;
 mod login_view;
 mod captcha_view;
 #[cfg(feature = "memprof")]
@@ -47,12 +63,16 @@ mod video_player;
 mod net_images;
 mod overlay;
 mod lottie;
+mod narrator;
 mod palette;
 mod paths;
+mod picture_text;
 mod presence;
 mod shortcodes;
 mod spellcheck;
+mod hibernate;
 mod highlight;
+mod gifts;
 mod invites;
 mod hotkey;
 #[cfg(target_os = "linux")]
@@ -64,6 +84,7 @@ mod streamer;
 mod style;
 mod svg;
 mod system_fonts;
+mod team_message;
 mod theme_files;
 mod time_query;
 mod translate;
@@ -91,21 +112,17 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[global_allocator]
 static GLOBAL: memprof::Prof = memprof::Prof;
 
-/// Window / taskbar icon: the blurple "R" (the .exe gets it from rustcord.rc).
-#[cfg(not(target_os = "macos"))]
+/// Window / taskbar icon: the one picked in Settings (the .exe gets the blurple "R" from rustcord.rc).
+#[cfg(not(any(windows, target_os = "macos")))]
 fn app_icon() -> egui::IconData {
-    match image::load_from_memory(include_bytes!("../assets/icon-256.png")) {
-        Ok(img) => {
-            let rgba = img.to_rgba8();
-            egui::IconData { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() }
-        }
-        Err(_) => egui::IconData::default(),
-    }
+    features::saved_app_icon(paths::config_dir().as_deref()).icon_data()
 }
 
-// Keep the bundle's RustCord.icns in the Dock. An empty icon tells eframe
-// to leave it alone, while omitting the icon installs eframe's default.
-#[cfg(target_os = "macos")]
+// Keep the bundle's RustCord.icns in the Dock; on Windows `set_app_icon`
+// has the right sizes ready-made, where eframe takes 60 ms of every start to
+// scale one down. An empty icon tells eframe to leave it alone, while omitting
+// the icon installs eframe's default.
+#[cfg(any(windows, target_os = "macos"))]
 fn app_icon() -> egui::IconData {
     egui::IconData::default()
 }
@@ -135,7 +152,7 @@ fn main() -> eframe::Result<()> {
     linux::prefer_x11();
     // The uninstaller's "delete my saved login": end every saved session at
     // Discord and forget it, with no window.
-    if std::env::args().any(|a| a == "--logout-all") {
+    if deep_links::flag("--logout-all") {
         accounts::log_out_all();
         return Ok(());
     }
@@ -146,9 +163,14 @@ fn main() -> eframe::Result<()> {
     // or a demo, test window or developer build replaces it or runs beside
     // it as before (see `app::single_instance` and
     // `diagnostics::close_other_instances`).
+    // (A `discord://` link this launch was made for goes with it: left for
+    // the one running, or for this one if none is.)
+    if let Some(Some(link)) = deep_links::of_this_launch() {
+        deep_links::leave(&link);
+    }
     #[cfg(windows)]
     if app::single_instance()
-        && !std::env::args().any(|a| a == app::REPLACE_RUNNING)
+        && !deep_links::flag(app::REPLACE_RUNNING)
         && !autostart::started_minimized()
         && tray::ask_other_to_show()
     {
@@ -156,7 +178,7 @@ fn main() -> eframe::Result<()> {
     }
     #[cfg(target_os = "linux")]
     if app::single_instance()
-        && !std::env::args().any(|a| a == app::REPLACE_RUNNING)
+        && !deep_links::flag(app::REPLACE_RUNNING)
         && !autostart::started_minimized()
         && linux::ask_other_to_show()
     {
@@ -167,11 +189,21 @@ fn main() -> eframe::Result<()> {
     #[cfg(target_os = "linux")]
     linux::init();
     diagnostics::close_other_instances();
+    // (Now that nothing else writes them, and before anything reads them.)
+    backup::put_back();
     diagnostics::idle::start();
     i18n::init();
-    let demo = std::env::args().any(|a| a == "--demo");
-    // The network thread and the saved login's session start now, while the
-    // window, its GPU context and the fonts are being set up.
+    #[cfg(target_os = "macos")]
+    deep_links::mac::listen();
+    // (Asked for now, while the key that asks for it is still held.)
+    let safe = safe_mode::on();
+    let demo = deep_links::flag("--demo");
+    if deep_links::flag(app::OPENGL) {
+        eframe::OPENGL.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    // The graphics card, the network thread and the saved login's session
+    // start now, while the window and the fonts are being set up.
+    eframe::prepare();
     let backend = backend::Backend::spawn(demo);
     let launch = app::Launch::begin(&backend, demo);
 
@@ -195,7 +227,7 @@ fn main() -> eframe::Result<()> {
     // (Windows' can turn see-through at any time, see backdrop.rs.)
     #[cfg(not(windows))]
     let viewport = {
-        let clear = features::window_transparency_on(paths::config_dir().as_deref());
+        let clear = !safe && features::window_transparency_on(paths::config_dir().as_deref());
         backdrop::MADE_TRANSPARENT.store(clear, std::sync::atomic::Ordering::Relaxed);
         viewport.with_transparent(clear)
     };
@@ -211,6 +243,7 @@ fn main() -> eframe::Result<()> {
         eframe::egui_glow::painter::CPU_SHAPES.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    let started = std::time::Instant::now();
     let result = eframe::run_native(
         "RustCord",
         options,
@@ -221,7 +254,10 @@ fn main() -> eframe::Result<()> {
                 linux::wake_on_quit_request(&cc.egui_ctx);
             }
             #[cfg(target_os = "macos")]
-            tray::add_edit_menu();
+            {
+                tray::add_edit_menu();
+                deep_links::mac::wake(&cc.egui_ctx);
+            }
             Ok(Box::new(app::RustCord::new(cc, demo, backend, launch)))
         }),
     );
@@ -230,6 +266,18 @@ fn main() -> eframe::Result<()> {
     match &result {
         Ok(()) => log::info!("RustCord exited normally (window closed)"),
         Err(e) => log::error!("RustCord exited with an error: {e}"),
+    }
+    // The graphics driver was updated or restarted: a new RustCord starts with
+    // the new one. Twice in a minute, and OpenGL gets to try.
+    if matches!(result, Err(eframe::Error::GraphicsCardLost)) {
+        let again = started.elapsed() < std::time::Duration::from_secs(60);
+        let mut more = Vec::new();
+        more.extend(again.then_some(app::OPENGL));
+        more.extend(safe.then_some(safe_mode::FLAG));
+        match std::env::current_exe().and_then(|exe| app::start_successor(exe, &more)) {
+            Ok(()) => return Ok(()),
+            Err(e) => log::error!("couldn't start again: {e}"),
+        }
     }
     result
 }

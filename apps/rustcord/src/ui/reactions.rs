@@ -120,6 +120,10 @@ fn emoji_image(e: &ReactionEmoji) -> Option<String> {
 }
 
 impl RustCord {
+    pub(super) fn can_reply(&self, channel: Id) -> bool {
+        self.store.channels.get(&channel).is_none_or(|c| self.has_message_box(c))
+    }
+
     pub(super) fn can_manage_messages(&self, channel: Id) -> bool {
         const MANAGE_MESSAGES: u64 = 1 << 13;
         self.store.channels.get(&channel).and_then(|c| Some((c.guild_id?, self.store.channel_perms(c))))
@@ -183,7 +187,7 @@ impl RustCord {
                 Ok(v) => {
                     if let (Some(ch), Some(id)) = (Id::from_value(&v["channel_id"]), Id::from_value(&v["id"])) {
                         if let (Some(m), Ok(poll)) = (self.store.message_mut(ch, id), discord::model::Poll::deserialize(&v["poll"])) {
-                            m.poll = Some(poll);
+                            m.poll = Some(Box::new(poll));
                         }
                     }
                 }
@@ -305,7 +309,7 @@ impl RustCord {
                                         let Some(a) = m.poll.as_ref().and_then(|p| p.answers.iter().find(|a| a.answer_id == *id)) else { continue };
                                         let mut x = pill.left() + 10.0;
                                         if let Some(url) = a.poll_media.emoji.as_ref().and_then(emoji_image) {
-                                            egui::Image::new(url).paint_at(ui, Rect::from_center_size(pos2(x + 10.0, cy), vec2(20.0, 20.0)));
+                                            super::paint_contained(ui, Rect::from_center_size(pos2(x + 10.0, cy), vec2(20.0, 20.0)), egui::Image::new(url));
                                             x += 26.0;
                                         }
                                         let right = ui.painter().text(pos2(pill.right() - 10.0, cy), Align2::RIGHT_CENTER, count.to_string(), bold_font(14.0), color);
@@ -318,7 +322,7 @@ impl RustCord {
                                     }
                                     Target::Reaction { emoji, burst } => {
                                         if let Some(url) = emoji_image(emoji) {
-                                            egui::Image::new(url).paint_at(ui, Rect::from_center_size(pos2(pill.left() + 18.0, cy), vec2(20.0, 20.0)));
+                                            super::paint_contained(ui, Rect::from_center_size(pos2(pill.left() + 18.0, cy), vec2(20.0, 20.0)), egui::Image::new(url));
                                         }
                                         if *burst {
                                             ui.painter().text(pos2(pill.left() + 33.0, cy), Align2::CENTER_CENTER, icon::BOLT, icon_font(12.0), t.accent);
@@ -327,7 +331,7 @@ impl RustCord {
                                         ui.painter().text(pos2(pill.left() + 44.0, cy), Align2::LEFT_CENTER, count.to_string(), bold_font(14.0), color);
                                         if manage && resp.hovered() {
                                             let x = pos2(pill.right() - 14.0, cy);
-                                            delete = ui.rect_contains_pointer(Rect::from_center_size(x, vec2(26.0, 28.0)));
+                                            delete = eframe::pointer_over(ui, Rect::from_center_size(x, vec2(26.0, 28.0)));
                                             ui.painter().text(x, Align2::CENTER_CENTER, icon::CLOSE, icon_font(13.0), if delete { t.danger } else { t.interactive_normal });
                                             if delete {
                                                 resp = resp.on_hover_text(tr("Remove Reactions for Emoji"));
@@ -379,7 +383,7 @@ impl RustCord {
                                         ui.painter().rect_filled(row.shrink2(vec2(8.0, 1.0)), 4.0, crate::style::rgba(151, 151, 159, 20));
                                         if manage {
                                             let x = pos2(row.right() - 26.0, row.center().y);
-                                            delete = ui.rect_contains_pointer(Rect::from_center_size(x, vec2(32.0, 32.0)));
+                                            delete = eframe::pointer_over(ui, Rect::from_center_size(x, vec2(32.0, 32.0)));
                                             ui.painter().text(x, Align2::CENTER_CENTER, icon::CLOSE, icon_font(14.0), if delete { t.danger } else { t.interactive_normal });
                                             if delete {
                                                 resp = resp.on_hover_text(tr("Remove Reaction"));

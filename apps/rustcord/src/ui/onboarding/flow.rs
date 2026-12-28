@@ -797,9 +797,9 @@ impl RustCord {
         let x = rect.center().x;
         let mut y = rect.center().y - h / 2.0;
         let icon = Rect::from_min_size(pos2(x - 67.5, y), vec2(135.0, 135.0));
-        match &guild.icon {
-            Some(hash) => {
-                egui::Image::new(format!("https://cdn.discordapp.com/icons/{g}/{hash}.png?size=160")).rounding(42.0).show_loading_spinner(false).paint_at(ui, icon);
+        match crate::ui::guild_icon_uri(guild, 160) {
+            Some(url) => {
+                egui::Image::new(url).rounding(42.0).show_loading_spinner(false).paint_at(ui, icon);
             }
             None => {
                 ui.painter().rect_filled(icon, 42.0, t.bg_primary);
@@ -1029,7 +1029,7 @@ fn options(ui: &mut Ui, t: &Theme, pi: usize, p: &Prompt, flow: &Flow, counts: O
         p.rect_stroke(r.shrink(0.5), 12.0, Stroke::new(1.0_f32, edge));
         let mut x = r.left() + 17.0;
         if let Some(src) = &o.image {
-            egui::Image::new(src.as_str()).show_loading_spinner(false).paint_at(ui, Rect::from_min_size(pos2(x, r.center().y - 11.0), vec2(22.0, 22.0)));
+            super::super::paint_contained(ui, Rect::from_min_size(pos2(x, r.center().y - 11.0), vec2(22.0, 22.0)), egui::Image::new(src.as_str()).show_loading_spinner(false));
             x += 34.0;
         }
         let words = title.size().y + detail.as_ref().map_or(0.0, |d| 4.0 + d.size().y);

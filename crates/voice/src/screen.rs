@@ -41,6 +41,9 @@ mod capture;
 #[cfg(any(test, target_os = "windows", target_os = "macos"))]
 #[path = "screen/convert.rs"]
 mod convert;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[path = "screen/device_sound.rs"]
+mod device_sound;
 #[cfg(target_os = "linux")]
 #[path = "screen/gstreamer_linux.rs"]
 mod gstreamer;
@@ -148,9 +151,18 @@ pub(crate) struct Settings {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// The source's own size: what a camera is opened at.
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos", target_os = "linux")), allow(dead_code))]
+    pub native: (u32, u32),
+    /// A Go Live stream, whose sound can be turned on while it runs; not the call's camera.
+    pub share: bool,
     pub cursor: bool,
     /// Share system audio with the screen; call microphone settings are independent.
     pub audio: bool,
+    /// The window is a game's: when the game replaces it, its new one is shared
+    /// ([`crate::ScreenSource::game`]).
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub follow: bool,
 }
 impl Settings {
     /// The encoded size for a source and a quality: at most `max_height` tall (0 keeps the
@@ -191,8 +203,11 @@ impl Settings {
                 23..=45 => 30,
                 _ => 60,
             },
+            native: (source_width, source_height),
+            share: !matches!(source, SourceId::Camera(_)),
             cursor: true,
             audio,
+            follow: false,
         };
         if !settings.valid() {
             return Err("Screen sharing is unavailable for these settings");
@@ -296,6 +311,8 @@ pub(crate) struct RawFrame {
 pub(crate) struct EncodedFrame {
     pub data: Vec<u8>,
     pub timestamp: u32,
+    /// When `timestamp` was, on this computer's clock.
+    pub captured: std::time::Instant,
     pub keyframe: bool,
 }
 
@@ -334,11 +351,13 @@ pub(crate) fn sources() -> Result<Vec<NativeSource>, &'static str> {
     Err("Screen sharing is available on Windows and Linux only")
 }
 
-/// The other applications playing sound now, by name (Linux; elsewhere empty).
+/// The other applications playing sound now, by name (Linux and Windows; elsewhere empty).
 pub(crate) fn audio_apps() -> Vec<String> {
     #[cfg(target_os = "linux")]
     return audio_linux::playing();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    return capture::playing_apps();
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     Vec::new()
 }
 
@@ -357,6 +376,48 @@ pub(crate) fn chosen_audio_apps() -> Option<Vec<String>> {
     return audio_linux::choice();
     #[cfg(not(target_os = "linux"))]
     None
+}
+
+/// One application's live playback for the MicSoundboard plugin (Linux and Windows). Dropping it
+/// stops the capture.
+pub(crate) struct AppAudioWorker {
+    #[cfg(target_os = "linux")]
+    inner: audio_linux::Worker,
+    #[cfg(target_os = "windows")]
+    _inner: capture::OneApp,
+}
+impl AppAudioWorker {
+    /// Why the capture ended, once it has (and only once).
+    pub(crate) fn result(&mut self) -> Option<Result<(), &'static str>> {
+        #[cfg(target_os = "linux")]
+        return self.inner.result();
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+}
+
+/// Start capturing only the application named `app` (as [`audio_apps`] lists it), streaming
+/// 48 kHz stereo chunks to `send`. Linux and Windows; elsewhere an error.
+pub(crate) fn start_app_audio(
+    app: &str,
+    send: tokio::sync::mpsc::Sender<AudioChunk>,
+    stop: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
+    epoch: Arc<AtomicU64>,
+) -> Result<AppAudioWorker, &'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        audio_linux::available()?;
+        let inner = audio_linux::Worker::start_selected(send, stop, ready, epoch, vec![app.to_string()])?;
+        Ok(AppAudioWorker { inner })
+    }
+    #[cfg(target_os = "windows")]
+    return capture::OneApp::start(app, send, stop, ready, epoch).map(|_inner| AppAudioWorker { _inner });
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (app, send, stop, ready, epoch);
+        Err("Application audio capture is available on Windows and Linux only")
+    }
 }
 
 /// One still of a source, at most `max_width` wide, as RGBA.
@@ -396,6 +457,33 @@ pub(crate) fn source_size(id: SourceId) -> Result<(u32, u32), &'static str> {
     }
 }
 
+/// The size to share a source at, before the quality narrows it. A capture card or camera is
+/// opened no larger than the quality needs (every picture is converted at that size), but not
+/// smaller either while it has a larger one: some cards have a single size.
+pub(crate) fn share_size(id: SourceId, quality: crate::StreamQuality) -> Result<(u32, u32), &'static str> {
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if let SourceId::Camera(camera) = id {
+        let (want, larger) = device_sizes(quality.max_height);
+        let size = camera::size(camera, want)?;
+        return if size.1 < want.1 && larger != want { camera::size(camera, larger) } else { Ok(size) };
+    }
+    let _ = quality;
+    source_size(id)
+}
+
+/// The size to ask a capture device for at a quality's height (0: as large as it has), and
+/// the one to ask for next when all it has at that is smaller.
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos", target_os = "linux")), allow(dead_code))]
+fn device_sizes(max_height: u32) -> ((u32, u32), (u32, u32)) {
+    const LARGEST: (u32, u32) = (MAX_SHARE_WIDTH, MAX_SHARE_HEIGHT);
+    match max_height {
+        0 => (LARGEST, LARGEST),
+        1..=720 => ((1280, 720), (1920, 1080)),
+        721..=1080 => ((1920, 1080), LARGEST),
+        _ => ((2560, 1440), LARGEST),
+    }
+}
+
 /// A new source or quality for a running share (with the desktop's pick when the new source
 /// is Linux's portal), and where its outcome goes.
 type Change = (
@@ -414,12 +502,14 @@ pub(crate) struct Worker {
 impl Worker {
     /// Start capturing. A portal source captures `pick`, or asks the desktop when there is
     /// none. Previews go to `preview` (whose wake tells the application), one each time
-    /// `preview_wanted` is set, at most every 66 ms.
+    /// `preview_wanted` is set, at most every 66 ms. `followed` is given the window a share
+    /// goes on in, once its game has replaced the one that was picked (else 0).
     pub fn start(
         settings: Settings,
         pick: Option<Pick>,
         preview: VideoSink,
         preview_wanted: Arc<AtomicBool>,
+        followed: Arc<AtomicU64>,
     ) -> Result<(Self, Video), &'static str> {
         // macOS: cameras only (experimental), no screens.
         let supported = cfg!(any(target_os = "windows", target_os = "linux"))
@@ -437,13 +527,13 @@ impl Worker {
         stats.set_size(settings.width as usize, settings.height as usize);
         // A few frames of slack absorbs send jitter without forcing keyframes on every hiccup.
         let (send, frames) = tokio::sync::mpsc::channel(3);
-        // A screen share can turn its system audio on later (`change`), so its queue is there
-        // from the start; a camera has none.
-        let (audio_send, audio) = if matches!(settings.source, SourceId::Camera(_)) {
-            (None, None)
-        } else {
+        // A share can turn its sound on later (`change`), so its queue is there from the
+        // start; the call's camera has none.
+        let (audio_send, audio) = if settings.share {
             let (send, receive) = tokio::sync::mpsc::channel(4);
             (Some(send), Some(receive))
+        } else {
+            (None, None)
         };
         let (changes, changed) = std::sync::mpsc::channel();
         let shared = Shared {
@@ -456,6 +546,7 @@ impl Worker {
             audio_epoch: audio_epoch.clone(),
             preview,
             preview_wanted,
+            followed,
         };
         let worker_failure = failure.clone();
         std::thread::Builder::new()
@@ -544,6 +635,8 @@ struct Shared {
     audio_epoch: Arc<AtomicU64>,
     preview: VideoSink,
     preview_wanted: Arc<AtomicBool>,
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    followed: Arc<AtomicU64>,
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
@@ -598,10 +691,10 @@ impl Capturing {
         let mut fullscreen = None;
         let source: Box<dyn std::any::Any> = match settings.source {
             SourceId::Camera(id) => {
-                let _ = audio;
-                Box::new(camera::Camera::start(
+                let camera = camera::Camera::start(
                     id,
-                    (settings.width, settings.height),
+                    settings.native,
+                    settings.fps,
                     camera::Outputs {
                         frames: frames_send,
                         recycle: recycled,
@@ -609,7 +702,20 @@ impl Capturing {
                         pending: pending.clone(),
                         cancel: shared.stop.clone(),
                     },
-                )?)
+                )?;
+                // A capture card's own sound goes with its picture, where it has any.
+                #[cfg(target_os = "windows")]
+                let camera = {
+                    let sound = audio.filter(|_| settings.audio).and_then(|send| {
+                        device_sound::DeviceSound::start(id, send, shared.ready.clone(), shared.audio_epoch.clone())
+                            .inspect_err(|error| log::info!("go live: sharing the device without sound: {error}"))
+                            .ok()
+                    });
+                    (camera, sound)
+                };
+                #[cfg(not(target_os = "windows"))]
+                let _ = audio;
+                Box::new(camera)
             }
             #[cfg(target_os = "windows")]
             _ => {
@@ -651,6 +757,94 @@ impl Capturing {
 impl Drop for Capturing {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Release);
+    }
+}
+
+/// Takes a screen or window up again when its capture ends by itself: a game going
+/// fullscreen changes the screen's mode, or closes its window and opens another (#578).
+#[cfg(target_os = "windows")]
+struct Resume {
+    window: Option<capture::Followed>,
+    /// Whether a new window of the application may take its place.
+    follow: bool,
+    /// The latest times it was taken up again.
+    times: Vec<std::time::Instant>,
+}
+
+#[cfg(target_os = "windows")]
+impl Resume {
+    /// How long to look for it, and how often.
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(6);
+    const PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
+    /// A capture that keeps ending is given up after this many in a minute.
+    const MOST: usize = 5;
+
+    fn new(settings: Settings) -> Self {
+        Self {
+            window: match settings.source {
+                SourceId::Window(id) => capture::Followed::new(id),
+                _ => None,
+            },
+            follow: settings.follow,
+            times: Vec::new(),
+        }
+    }
+
+    fn tick(&mut self) {
+        if let Some(window) = &mut self.window {
+            window.tick();
+        }
+    }
+
+    /// The capture that carries on, or `None` when the share is `over` meanwhile.
+    fn again(
+        &mut self,
+        settings: &mut Settings,
+        shared: &Shared,
+        audio: &Option<tokio::sync::mpsc::Sender<AudioChunk>>,
+        over: impl Fn() -> bool,
+    ) -> Result<Option<Capturing>, &'static str> {
+        const ENDED: &str = "The selected screen or window stopped sharing";
+        let lost = std::time::Instant::now();
+        self.times
+            .retain(|at| lost.duration_since(*at) < std::time::Duration::from_secs(60));
+        if self.times.len() >= Self::MOST {
+            return Err(ENDED);
+        }
+        self.times.push(lost);
+        while lost.elapsed() < Self::PATIENCE {
+            if over() {
+                return Ok(None);
+            }
+            let source = match settings.source {
+                SourceId::Window(_) => self
+                    .window
+                    .as_ref()
+                    .and_then(|window| window.window(self.follow))
+                    .map(SourceId::Window),
+                source => Some(source),
+            };
+            if let Some(source) = source {
+                let next = Settings { source, ..*settings };
+                if let Ok(capture) = Capturing::start(next, shared, audio.clone()) {
+                    log::info!(
+                        "Go Live: the capture ended by itself; {} after {} ms",
+                        if source == settings.source { "taken up again" } else { "following the application's new window" },
+                        lost.elapsed().as_millis()
+                    );
+                    if source != settings.source
+                        && let SourceId::Window(id) = source
+                    {
+                        self.window = capture::Followed::new(id);
+                        shared.followed.store(id, Ordering::Release);
+                    }
+                    *settings = next;
+                    return Ok(Some(capture));
+                }
+            }
+            std::thread::sleep(Self::PAUSE);
+        }
+        Err(ENDED)
     }
 }
 
@@ -728,6 +922,8 @@ fn encode_loop(
     // RTP timestamps count from the start of this share, across changes of what it shows.
     let origin = Instant::now();
     let mut capture = Capturing::start(settings, shared, audio.clone())?;
+    #[cfg(target_os = "windows")]
+    let mut resume = Resume::new(settings);
     let mut encoding: Option<ScreenEncoder> = None;
     let mut first_frame_deadline = Some(Instant::now() + Duration::from_secs(15));
     let mut next_frame = Instant::now();
@@ -736,11 +932,15 @@ fn encode_loop(
     let mut preview_pacer = PreviewPacer::default();
 
     while !stop.load(Ordering::Acquire) && !send.is_closed() {
+        let mut switched = false;
         if let Ok((next, _, reply)) = changes.try_recv() {
             // The old capture ends before the new one starts: Windows 10 duplicates a screen
             // for one capture at a time.
             drop(capture);
             let started = Capturing::start(next, shared, audio.clone());
+            if started.is_ok() {
+                shared.followed.store(0, Ordering::Release);
+            }
             let _ = reply.send(started.as_ref().map(|_| ()).map_err(|error| *error));
             capture = match started {
                 Ok(started) => {
@@ -750,6 +950,29 @@ fn encode_loop(
                 // What was shared before carries on; if even that fails, the share ends.
                 Err(_) => Capturing::start(settings, shared, audio.clone())?,
             };
+            switched = true;
+            #[cfg(target_os = "windows")]
+            {
+                resume = Resume::new(settings);
+            }
+        } else if capture.stopped.load(Ordering::Acquire) {
+            if matches!(settings.source, SourceId::Camera(_)) {
+                return Err("The camera stopped; it may have been unplugged");
+            }
+            #[cfg(not(target_os = "windows"))]
+            return Err("The selected screen or window stopped sharing");
+            #[cfg(target_os = "windows")]
+            {
+                drop(capture);
+                let over = || stop.load(Ordering::Acquire) || send.is_closed();
+                match resume.again(&mut settings, shared, &audio, over)? {
+                    Some(again) => capture = again,
+                    None => return Ok(()),
+                }
+                switched = true;
+            }
+        }
+        if switched {
             // A new size or rate needs a new encoder, which starts with a keyframe; system
             // audio from the old capture is left behind.
             audio_epoch.fetch_add(1, Ordering::AcqRel);
@@ -763,19 +986,16 @@ fn encode_loop(
             first_frame_deadline = Some(Instant::now() + Duration::from_secs(15));
             next_frame = Instant::now();
         }
-        if capture.stopped.load(Ordering::Acquire) {
-            return Err(if matches!(settings.source, SourceId::Camera(_)) {
-                "The camera stopped; it may have been unplugged"
-            } else {
-                "The selected screen or window stopped sharing"
-            });
-        }
         let frame = match capture.frames.recv_timeout(Duration::from_millis(100)) {
             Ok(frame) => {
                 capture.pending.store(false, Ordering::Release);
                 Some(frame)
             }
             Err(_) if stop.load(Ordering::Acquire) || send.is_closed() => break,
+            // The capture has just ended by itself: seen to above.
+            Err(mpsc::RecvTimeoutError::Disconnected) if capture.stopped.load(Ordering::Acquire) => {
+                continue;
+            }
             Err(mpsc::RecvTimeoutError::Timeout)
                 if first_frame_deadline.is_none_or(|deadline| Instant::now() < deadline) =>
             {
@@ -797,8 +1017,11 @@ fn encode_loop(
             break;
         }
         #[cfg(target_os = "windows")]
-        if let Some(watch) = &mut capture.fullscreen {
-            watch.tick();
+        {
+            if let Some(watch) = &mut capture.fullscreen {
+                watch.tick();
+            }
+            resume.tick();
         }
         let now = Instant::now();
         let fresh = frame.is_some();
@@ -872,7 +1095,10 @@ fn encode_loop(
         }
         let frame = EncodedFrame {
             data,
-            timestamp: (origin.elapsed().as_micros() * 90 / 1000) as u32,
+            // When the picture was taken, not when its encoding ended: how long that took
+            // differs from picture to picture, and viewers pace them by this.
+            timestamp: (now.duration_since(origin).as_micros() * 90 / 1000) as u32,
+            captured: now,
             keyframe: is_keyframe,
         };
         if send.try_send(frame).is_err() {

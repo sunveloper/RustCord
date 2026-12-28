@@ -65,6 +65,8 @@ pub enum GuildAct {
     Insights,
     Privacy,
     Notifications,
+    /// A sound of your own for its messages.
+    Sound,
     PerServerProfile,
     CreateChannel,
     CreateCategory,
@@ -77,6 +79,7 @@ pub enum GuildAct {
     Move(GuildMove),
     Leave,
     CopyId,
+    CopyRaw,
     CopyIconLink,
     CopyBannerLink,
 }
@@ -101,7 +104,6 @@ pub enum FolderAct {
 }
 
 /// Folder Settings (a folder's name and colour), while open.
-#[derive(Clone)]
 pub struct FolderDialog {
     pub folder: u64,
     pub name: String,
@@ -109,6 +111,8 @@ pub struct FolderDialog {
     pub color: Option<u32>,
     /// The name box takes the keyboard when the dialog opens, as on Discord.
     focus: bool,
+    /// An icon of your own (RustCord's, only here).
+    icon: super::folder_icon::Choice,
 }
 
 /// The colour Discord's client gives a folder without one (BRAND_500); picking it saves
@@ -226,7 +230,8 @@ impl RustCord {
             FolderAct::Settings => {
                 if let Some(x) = self.store.folders.iter().find(|x| x.id == Some(f)) {
                     self.guild_dialog = None;
-                    self.folder_dialog = Some(FolderDialog { folder: f, name: x.name.clone().unwrap_or_default(), color: x.color, focus: true });
+                    let icon = super::folder_icon::Choice::of(self.prefs.folder_icons.get(&f));
+                    self.folder_dialog = Some(FolderDialog { folder: f, name: x.name.clone().unwrap_or_default(), color: x.color, focus: true, icon });
                 }
             }
             FolderAct::CloseAll => {
@@ -374,6 +379,7 @@ impl RustCord {
             rows.push(Row::Sub { glyph: None, label: "Mute Server".into(), sub: None, rows: MUTE_TIMES.iter().map(|(s, l)| item(None, l, GuildAct::Mute(*s))).collect() });
         }
         rows.push(Row::Sub { glyph: None, label: "Notification Settings".into(), sub: Some(level_label(level).into()), rows: notify_rows(&n, level) });
+        rows.push(item(None, "Notification Sound…", GuildAct::Sound));
         rows.push(Row::Check { glyph: None, label: "Hide Muted Channels".into(), on: self.store.hide_muted.contains(&g), act: GuildAct::HideMuted });
         if community {
             rows.push(Row::Check { glyph: None, label: "Show All Channels".into(), on: n.flags & GuildNotify::OPT_IN_CHANNELS_ON == 0, act: GuildAct::ShowAllChannels });
@@ -426,10 +432,12 @@ impl RustCord {
     /// Discord's "Copy Server Info" (Developer Mode only): the ID, and the
     /// icon and banner image links when the server has them.
     fn copy_server_info(&self, guild: &discord::model::Guild) -> Vec<Row> {
+        let raw = self.rencord.enabled(rencord::plugins::view_raw::ID).is_some();
         if !self.developer_mode() {
-            return Vec::new();
+            return if raw { vec![Row::Sep, item(None, "Copy Server JSON", GuildAct::CopyRaw)] } else { Vec::new() };
         }
         let mut copy = vec![item(Some(icon::ID), "Copy Server ID", GuildAct::CopyId)];
+        if raw { copy.push(item(None, "Copy Server JSON", GuildAct::CopyRaw)); }
         if guild.icon.is_some() {
             copy.push(item(Some(icon::LINK), "Copy Server Icon Image Link", GuildAct::CopyIconLink));
         }
@@ -523,6 +531,7 @@ impl RustCord {
                 self.guild_dialog = Some(GuildDialog::Privacy { guild: g });
             }
             GuildAct::Notifications => self.guild_dialog = Some(GuildDialog::Notifications { guild: g }),
+            GuildAct::Sound => self.open_sound_dialog(super::notify_sounds::SoundFor::Guild(g)),
             GuildAct::PerServerProfile => self.open_profile_editor(Some(g)),
             GuildAct::CreateChannel | GuildAct::CreateCategory => {
                 self.server_dialog = Some(crate::features::ServerDialog::CreateChannel {
@@ -557,6 +566,13 @@ impl RustCord {
             GuildAct::Leave => self.server_dialog = Some(crate::features::ServerDialog::LeaveServer { guild: g }),
             // (Copied without a toast, as on Discord; the same for the links.)
             GuildAct::CopyId => self.ctx.copy_text(g.to_string()),
+            GuildAct::CopyRaw => {
+                if self.rencord.enabled(rencord::plugins::view_raw::ID).is_some() {
+                    if let Some(gs) = self.store.guilds.get(&g) {
+                        if let Ok(json) = serde_json::to_string_pretty(&gs.guild) { self.ctx.copy_text(json); }
+                    }
+                }
+            }
             GuildAct::CopyIconLink | GuildAct::CopyBannerLink => {
                 let Some(guild) = self.store.guilds.get(&g).map(|gs| &gs.guild) else { return };
                 // Discord web's links: WebP, animated ones flagged, 1024 px
@@ -740,6 +756,7 @@ impl RustCord {
         }
         let t = self.theme.clone();
         let mut done = false;
+        let mut problem = None;
         let close = dialog(ctx, &t, "Folder Settings", None, 440.0, |ui| {
             ui.label(RichText::new(crate::i18n::tr("Folder Name")).font(crate::style::medium(14.0)).color(t.header_primary));
             ui.add_space(8.0);
@@ -763,14 +780,21 @@ impl RustCord {
             ui.label(RichText::new(crate::i18n::tr("Folder Colour")).font(crate::style::medium(14.0)).color(t.header_primary));
             ui.add_space(8.0);
             folder_colours(ui, &t, &mut d.color);
+            ui.add_space(16.0);
+            ui.label(RichText::new(crate::i18n::tr("Folder Icon")).font(crate::style::medium(14.0)).color(t.header_primary));
+            problem = Self::folder_icon_choice(ui, &t, &mut d.icon);
             ui.add_space(24.0);
             footer(ui, |ui| {
                 done |= primary(ui, &t, "Done").clicked();
             });
         });
+        if let Some(problem) = problem {
+            self.toast(problem, true);
+        }
         if done {
             // Like Discord's, the default colour is saved as no colour.
             self.edit_folder(d.folder, &d.name, d.color.filter(|c| *c != DEFAULT_FOLDER_COLOR));
+            self.set_folder_icon(d.folder, d.icon);
         } else if !close && self.folder_dialog.is_none() {
             self.folder_dialog = Some(d);
         }
@@ -1393,8 +1417,9 @@ pub(super) fn draw_menu_at<A: Copy>(ctx: &egui::Context, t: &Theme, id: egui::Id
 /// for each 20 px icon, checkbox, radio or arrow (8 px gap), plus the row's
 /// 8 px padding on each side. The menu around them is 144-320 px wide.
 fn menu_width<A>(ctx: &egui::Context, rows: &[Row<A>]) -> f32 {
-    let text = |label: &str| ctx.fonts(|f| f.layout_no_wrap(label.to_string(), crate::style::medium(14.0), Color32::WHITE).size().x);
-    let second = |sub: &Option<String>| sub.as_deref().map_or(0.0, |s| ctx.fonts(|f| f.layout_no_wrap(s.to_string(), FontId::proportional(12.0), Color32::WHITE).size().x));
+    // (In your language, as the rows are drawn.)
+    let text = |label: &str| ctx.fonts(|f| f.layout_no_wrap(crate::i18n::tr(label).to_string(), crate::style::medium(14.0), Color32::WHITE).size().x);
+    let second = |sub: &Option<String>| sub.as_deref().map_or(0.0, |s| ctx.fonts(|f| f.layout_no_wrap(crate::i18n::tr(s).to_string(), FontId::proportional(12.0), Color32::WHITE).size().x));
     let icon = |glyph: &Option<&str>| if glyph.is_some() { 28.0 } else { 0.0 };
     let widest = rows
         .iter()

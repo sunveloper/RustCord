@@ -49,7 +49,7 @@ impl ApiError {
 #[derive(Clone)]
 pub struct Http {
     /// Talks to discord.com with the web client's headers, over the
-    /// browser's TLS handshake and HTTP/2 settings.
+    /// browser's TLS handshake (see [`discord_client`]).
     client: wreq::Client,
     /// Plain client for everything else (CDN downloads, themes): no Discord headers.
     plain: reqwest::Client,
@@ -400,12 +400,43 @@ pub fn set_account_locale(locale: &str) {
 
 /// `X-Context-Properties`: Discord's client sends `{"location": …}` (as
 /// base64 JSON) with every friend request it accepts, sends, declines or
-/// removes, naming the part of the app the click came from. Relationship
-/// writes without it look like a script to Discord's anti-spam.
+/// removes, and with every block, ignore and their undoing, naming the part
+/// of the app the click came from. Relationship writes without it look like a
+/// script to Discord's anti-spam.
 pub fn context_header(location: &str) -> (&'static str, String) {
+    context(&[("location", json!(location))])
+}
+
+/// `X-Context-Properties` with these fields, in this order. (Without any,
+/// `{}`: what web's client sends where it has a context but no location in it.)
+fn context(fields: &[(&str, Value)]) -> (&'static str, String) {
     use base64::Engine;
-    let json = json!({ "location": location }).to_string();
-    ("X-Context-Properties", base64::engine::general_purpose::STANDARD.encode(json))
+    ("X-Context-Properties", base64::engine::general_purpose::STANDARD.encode(ordered_json(fields)))
+}
+
+/// A friend request by user id (`PUT /users/@me/relationships/{id}`): what
+/// Discord's client puts in its body. The same request sent again with a
+/// solved captcha has the same body.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FriendRequest {
+    /// Someone Discord suggested (Friends → Suggestions).
+    pub suggested: bool,
+    /// You've confirmed accepting a request from someone you share no friends
+    /// or small servers with (Discord's "Accept friend request?").
+    pub stranger: bool,
+}
+
+impl FriendRequest {
+    fn body(self) -> Value {
+        let mut body = serde_json::Map::new();
+        if self.suggested {
+            body.insert("from_friend_suggestion".into(), true.into());
+        }
+        if self.stranger {
+            body.insert("confirm_stranger_request".into(), true.into());
+        }
+        Value::Object(body)
+    }
 }
 
 /// A captcha the person solved goes back the way Discord's client sends it:
@@ -477,6 +508,11 @@ pub fn invite_lookup_path(code: &str, event: Option<Id>, channel: Option<Id>, me
     }
     path.push_str("&with_permissions=true");
     Some(path)
+}
+
+/// A gift code's path, or None for text that can't be one.
+fn gift_path(code: &str) -> Option<String> {
+    (!code.is_empty() && code.len() <= 64 && code.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| format!("/entitlements/gift-codes/{code}"))
 }
 
 /// A snowflake sent as a JSON string.
@@ -637,8 +673,8 @@ fn discord_headers() -> reqwest::header::HeaderMap {
     h
 }
 
-/// Log, once per run, which HTTP version Discord's API answers over (HTTP/2
-/// when the connection offered it, as a browser's does).
+/// Log, once per run, which HTTP version Discord's API answers over (HTTP/1.1
+/// on Windows and Linux, see [`discord_client`]; HTTP/2 on macOS).
 fn note_http_version(version: reqwest::Version) {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -675,8 +711,13 @@ pub(crate) fn discord_client() -> wreq::Client {
     static CLIENT: std::sync::OnceLock<wreq::Client> = std::sync::OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            wreq::Client::builder()
-                .emulation(crate::fingerprint::browser_emulation())
+            let builder = wreq::Client::builder().emulation(crate::fingerprint::browser_emulation());
+            // Since 2026-12-23 Cloudflare in front of Discord answers 403
+            // "internal network error" (code 40333) to every request over
+            // HTTP/2 from the Chrome profile, whatever its headers. The same
+            // handshake over HTTP/1.1 is served, as is Safari's over HTTP/2.
+            let builder = if cfg!(target_os = "macos") { builder } else { builder.http1_only() };
+            builder
                 .cookie_store(true)
                 // (As before: a request that is redirected isn't followed.)
                 .redirect(wreq::redirect::Policy::none())
@@ -742,6 +783,19 @@ impl PageAnswer {
             locale: v["user_settings"]["locale"].as_str().map(String::from),
             required_actions: names.filter(|a| a.len() <= 48 && a.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')).map(String::from).collect(),
         })
+    }
+
+    /// Whether this refuses a sign-in until the account's password is
+    /// changed: the login form's error is then
+    /// `ACCOUNT_COMPROMISED_RESET_PASSWORD` rather than `INVALID_LOGIN`.
+    pub fn wants_new_password(&self, url: &str) -> bool {
+        if !sign_in_route(url) || !(400..500).contains(&self.status) || self.base64 {
+            return false;
+        }
+        let Some(v) = browser_json(&self.body) else { return false };
+        let fields = v["errors"].as_object().into_iter().flat_map(|e| e.values());
+        let mut errors = fields.flat_map(|f| f["_errors"].as_array().into_iter().flatten());
+        errors.any(|e| e["code"] == "ACCOUNT_COMPROMISED_RESET_PASSWORD")
     }
 
     /// The answer as the page may have it, when [`PageAnswer::login`] found
@@ -1346,10 +1400,11 @@ impl Http {
         Ok(serde_json::from_value(v)?)
     }
 
-    /// Open (or fetch) the DM channel with a user. Returns the channel object.
+    /// Open (or fetch) the DM channel with a user, with the context web's
+    /// `openPrivateChannel` sends from a profile or the friends list: one that
+    /// names no location. Returns the channel object.
     pub async fn open_dm(&self, user: Id) -> Result<Value> {
-        self.request(Method::POST, "/users/@me/channels", Some(json!({ "recipients": [user] })))
-            .await
+        self.request_with(Method::POST, "/users/@me/channels", Some(json!({ "recipients": [user] })), &[context(&[])]).await
     }
 
     /// A page of pinned messages, newest pin first, as Discord web asks for
@@ -1668,29 +1723,23 @@ impl Http {
     /// Accept a friend request (or send one) by user id. `location`: where in
     /// the client it was clicked, as Discord's own client names it ("Friends",
     /// "User Profile", "DM Channel", "Context Menu"); see [`context_header`].
-    pub async fn add_friend(&self, user: Id, location: &str) -> Result<()> {
-        self.add_friend_with(user, None, false, location).await
-    }
-
-    /// `add_friend`, with the answer to a captcha Discord demanded for it, and
-    /// `stranger` once you've confirmed accepting a request from someone you
-    /// share no friends or small servers with (Discord's "Accept friend request?").
-    pub async fn add_friend_with(&self, user: Id, captcha: Option<&crate::model::CaptchaAnswer>, stranger: bool, location: &str) -> Result<()> {
+    /// `captcha`: the answer to one Discord demanded for this same request.
+    pub async fn add_friend(&self, user: Id, request: FriendRequest, captcha: Option<&crate::model::CaptchaAnswer>, location: &str) -> Result<()> {
         let mut extra = vec![context_header(location)];
         extra.extend(captcha_headers(captcha));
-        let body = if stranger { json!({ "confirm_stranger_request": true }) } else { json!({}) };
-        self.request_with(Method::PUT, &format!("/users/@me/relationships/{user}"), Some(body), &extra).await?;
+        self.request_with(Method::PUT, &format!("/users/@me/relationships/{user}"), Some(request.body()), &extra).await?;
         Ok(())
     }
 
-    /// Send a friend request to someone from Friends → Suggestions, marked
-    /// as such like Discord's client does.
-    pub async fn add_suggested_friend(&self, user: Id, location: &str) -> Result<()> {
-        self.request_with(Method::PUT, &format!("/users/@me/relationships/{user}"), Some(json!({ "from_friend_suggestion": true })), &[context_header(location)]).await?;
+    /// Block someone (`location` as in [`Http::add_friend`]; from a menu it is
+    /// web's "ContextMenu"). [`Http::remove_relationship`] unblocks them.
+    pub async fn block(&self, user: Id, location: &str) -> Result<()> {
+        self.request_with(Method::PUT, &format!("/users/@me/relationships/{user}"), Some(json!({ "type": 2 })), &[context_header(location)]).await?;
         Ok(())
     }
 
-    /// Remove a friend / decline or cancel a request (`location` as in [`Http::add_friend`]).
+    /// Remove a friend / decline or cancel a request / unblock (`location` as
+    /// in [`Http::add_friend`]).
     pub async fn remove_relationship(&self, user: Id, location: &str) -> Result<()> {
         self.request_with(Method::DELETE, &format!("/users/@me/relationships/{user}"), None, &[context_header(location)]).await?;
         Ok(())
@@ -1757,6 +1806,19 @@ impl Http {
             answer.insert("retry_after".into(), json!(ratelimit::held(&route).as_secs_f64()));
         }
         Ok(InviteLookup::Answered { status, body })
+    }
+
+    /// Look a gift up for its card, once and not while its route is held
+    /// (like [`Http::lookup_invite`]).
+    pub async fn lookup_gift(&self, code: &str, agreement: bool) -> Result<InviteLookup> {
+        let path = gift_path(code).ok_or_else(|| anyhow!("That isn't a gift code."))?;
+        self.lookup_invite(&format!("{path}?with_application=false&with_subscription_plan=true&with_gift_subscription_agreement={agreement}"), true).await
+    }
+
+    /// Claim a gift, found in `channel` if it was in a message.
+    pub async fn claim_gift(&self, code: &str, channel: Option<Id>) -> Result<Value> {
+        let path = gift_path(code).ok_or_else(|| anyhow!("That isn't a gift code."))?;
+        self.request(Method::POST, &format!("{path}/redeem"), Some(json!({ "channel_id": channel.map(|c| c.to_string()), "gateway_checkout_context": null }))).await
     }
 
     /// Accept an invite the way Discord web does from a message's invite
@@ -1916,7 +1978,7 @@ mod tests {
     fn stored_attachments_include_only_supplied_metadata() {
         let mut file = Upload {
             filename: "cat.png".into(), description: None,
-            data: UploadData::Disk("original.png".into()),
+            data: UploadData::Disk("original.png".into()), anonymise: None,
         };
         assert_eq!(stored_attachment(0, &file, "cloud/key"), json!({
             "id": "0", "filename": "cat.png", "uploaded_filename": "cloud/key"
@@ -1940,7 +2002,7 @@ mod tests {
             voice: Some(VoiceMessageMeta { duration_secs: 3.48, waveform: "AAB/".into() }),
             ..Default::default()
         };
-        let file = Upload { filename: "voice-message.ogg".into(), description: None, data: UploadData::Memory(vec![1u8, 2].into()) };
+        let file = Upload { filename: "voice-message.ogg".into(), description: None, data: UploadData::Memory(vec![1u8, 2].into()), anonymise: None };
         let mut attachments = vec![stored_attachment(0, &file, "cloud/voice-message.ogg")];
         describe_voice_message(&mut attachments, msg.voice.as_ref().unwrap());
         let mut body = serde_json::to_value(&msg).unwrap();
@@ -2284,6 +2346,37 @@ mod tests {
         );
         assert_eq!(invite_lookup_path("../users/@me", None, None, None), None);
         assert_eq!(invite_lookup_path("", None, None, None), None);
+        assert_eq!(gift_path("Ab3dEf").as_deref(), Some("/entitlements/gift-codes/Ab3dEf"));
+        assert_eq!((gift_path("../../users/@me"), gift_path("")), (None, None));
+    }
+
+    /// What web's client sends with a click on a person: where it was, and for
+    /// a friend request the marks it carries, the same again after a captcha.
+    #[test]
+    fn clicks_on_people_say_where_they_were() {
+        use base64::Engine;
+        let read = |header: (&str, String)| {
+            assert_eq!(header.0, "X-Context-Properties");
+            String::from_utf8(base64::engine::general_purpose::STANDARD.decode(header.1).unwrap()).unwrap()
+        };
+        assert_eq!(read(context_header("ContextMenu")), r#"{"location":"ContextMenu"}"#);
+        assert_eq!(context(&[]).1, "e30=");
+        assert_eq!(FriendRequest::default().body(), json!({}));
+        assert_eq!(FriendRequest { suggested: true, stranger: false }.body(), json!({ "from_friend_suggestion": true }));
+        assert_eq!(FriendRequest { suggested: false, stranger: true }.body(), json!({ "confirm_stranger_request": true }));
+    }
+
+    #[test]
+    fn a_locked_account_is_told_from_a_wrong_password() {
+        let answer = |status: u16, body: &str| PageAnswer { status, status_text: String::new(), headers: vec![], body: body.into(), base64: false };
+        let login = "https://discord.com/api/v9/auth/login";
+        let refused = |code: &str| format!(r#"{{"code":50035,"message":"Invalid Form Body","errors":{{"login":{{"_errors":[{{"code":"{code}","message":"x"}}]}}}}}}"#);
+        assert!(answer(400, &refused("ACCOUNT_COMPROMISED_RESET_PASSWORD")).wants_new_password(login));
+        assert!(!answer(400, &refused("INVALID_LOGIN")).wants_new_password(login));
+        // Only a sign-in's refusal says so.
+        assert!(!answer(400, &refused("ACCOUNT_COMPROMISED_RESET_PASSWORD")).wants_new_password("https://discord.com/api/v9/experiments"));
+        assert!(!answer(200, &refused("ACCOUNT_COMPROMISED_RESET_PASSWORD")).wants_new_password(login));
+        assert!(!answer(503, "<html>").wants_new_password(login));
     }
 
     #[test]
