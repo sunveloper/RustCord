@@ -2067,6 +2067,12 @@ fn linux_ime_event(events: &mut Vec<egui::Event>, active: &mut bool, ime: &winit
 fn focus_a_node_in_the_tree(update: &mut accesskit::TreeUpdate) {
     let Some(tree) = &update.tree else { return };
     if !update.nodes.iter().any(|(id, _)| *id == update.focus) {
+        log::debug!(
+            "op=accesskit_focus_fallback missing_focus={} root={} nodes={}",
+            update.focus.0,
+            tree.root.0,
+            update.nodes.len()
+        );
         update.focus = tree.root;
     }
 }
