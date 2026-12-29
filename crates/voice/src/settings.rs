@@ -246,6 +246,25 @@ pub fn set_push_to_talk(mode: Option<bool>) {
     PUSH_TO_TALK.store(value, Ordering::Release);
 }
 
+/// How often Push to Mute's shortcut went down or up: odd while it is held. (A count, so
+/// the audio worker also notices a press that came and went between two of its looks.)
+static HELD_MUTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Push to Mute: `true` while its shortcut is held. Calls send nothing meanwhile, as
+/// while you are muted; nobody is told, as with Discord's.
+pub fn set_held_mute(held: bool) {
+    let _ = HELD_MUTE.try_update(Ordering::AcqRel, Ordering::Acquire, |turns| (held_at(turns) != held).then_some(turns + 1));
+}
+
+/// Whether the shortcut is held after going down or up `turns` times.
+pub(crate) fn held_at(turns: u64) -> bool {
+    turns % 2 == 1
+}
+
+pub(crate) fn held_mute_turns() -> u64 {
+    HELD_MUTE.load(Ordering::Acquire)
+}
+
 /// The call's send threshold: the input sensitivity, or with Push to Talk a level
 /// nothing reaches (key up) or everything does (key held).
 pub(crate) fn call_threshold_db() -> i16 {
@@ -566,13 +585,20 @@ impl MicTest {
         self.failure.get().is_none() && self.audio.running()
     }
     /// Why the test cannot hear anything, if it cannot.
-    pub fn error(&self) -> Option<&'static str> {
-        self.failure.get().copied().or_else(|| {
-            self.audio
-                .microphone_missing()
-                .then_some("No microphone is available")
-        })
+    pub fn problem(&self) -> Option<MicTestProblem> {
+        if self.failure.get().is_some() {
+            return Some(MicTestProblem::Speakers);
+        }
+        self.audio.microphone_problem().map(MicTestProblem::Microphone)
     }
+}
+
+/// What stops a [`MicTest`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MicTestProblem {
+    /// The speakers to play your voice on didn't open.
+    Speakers,
+    Microphone(crate::MicrophoneProblem),
 }
 
 /// The preferences are process-wide: tests that change them take turns.

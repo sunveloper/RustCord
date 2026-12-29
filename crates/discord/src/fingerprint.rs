@@ -391,6 +391,57 @@ pub const WEBSOCKET_HEADER_ORDER: [&str; 11] = [
     "Sec-WebSocket-Key",
 ];
 
+/// The same for a request to the API: recorded from Chromium 159 on
+/// 2026-12-28 for every kind of request the web client makes (they all fit
+/// this one order). Left to itself the HTTP library writes the names in
+/// lower case, in the order they were added and the host near the end, which
+/// no browser does; RustCord's requests looked like that from 0.4.54 (when
+/// they went back to HTTP/1.1) to 0.4.62. (`X-Installation-ID` is only ever
+/// the login page's own, should Discord give out such IDs.)
+pub const REQUEST_HEADER_ORDER: [&str; 31] = [
+    "Host",
+    "Connection",
+    "Content-Length",
+    "X-Captcha-Rqtoken",
+    "sec-ch-ua-platform",
+    "Authorization",
+    "X-Installation-ID",
+    "X-Debug-Options",
+    "sec-ch-ua",
+    "X-Failed-Requests",
+    "sec-ch-ua-mobile",
+    "X-Discord-Timezone",
+    "X-Context-Properties",
+    "X-Captcha-Key",
+    "X-Discord-MFA-Authorization",
+    "X-Super-Properties",
+    "X-Captcha-Session-Id",
+    "X-Audit-Log-Reason",
+    "X-Discord-Locale",
+    "User-Agent",
+    "Content-Type",
+    "X-Fingerprint",
+    "Accept",
+    "Origin",
+    "Sec-Fetch-Site",
+    "Sec-Fetch-Mode",
+    "Sec-Fetch-Dest",
+    "Referer",
+    "Accept-Encoding",
+    "Accept-Language",
+    "Cookie",
+];
+
+/// `names` as the HTTP library takes an order and spelling. (A name a request
+/// doesn't have is passed over.)
+pub(crate) fn header_order(names: &[&'static str]) -> wreq::header::OrigHeaderMap {
+    let mut order = wreq::header::OrigHeaderMap::with_capacity(names.len());
+    for name in names {
+        order.insert(*name);
+    }
+    order
+}
+
 /// The TLS handshake and HTTP/2 settings of the browser [`user_agent`]
 /// names, for connections to discord.com: Chrome's on Windows and Linux,
 /// Safari's on macOS. The profile's own headers are left out: RustCord sends

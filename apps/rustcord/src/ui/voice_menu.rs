@@ -416,7 +416,7 @@ impl RustCord {
             self.voice_ui.want_devices(ctx);
         }
         let in_call = self.voice.as_ref().is_some_and(|v| v.connected);
-        let level = if in_call && !self.self_mute && !self.self_deaf { voice::call_input_level_db() } else { -100.0 };
+        let level = if in_call && !self.mic_off() { voice::call_input_level_db() } else { -100.0 };
         if in_call && matches!(kind, VoiceMenuKind::Input | VoiceMenuKind::CallMic) {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
@@ -508,7 +508,7 @@ impl RustCord {
         let notify_state = match kind {
             VoiceMenuKind::Notify(ch) => {
                 let level = if self.is_thread(ch) { self.thread_level(ch) } else { self.store.channel_notify.get(&ch).copied().unwrap_or(3) };
-                let muted = if self.is_thread(ch) { self.store.thread_muted(ch) } else { self.store.muted_channels.contains(&ch) };
+                let muted = self.store.muted_itself(ch);
                 Some((ch, muted, level))
             }
             _ => None,
@@ -524,10 +524,10 @@ impl RustCord {
             .order(if matches!(kind, VoiceMenuKind::Stream(_)) { Order::Tooltip } else { Order::Foreground })
             .pivot(pivot)
             .fixed_pos(pos)
-            .constrain(true)
+            .constrain_to(ctx.screen_rect().shrink(8.0))
             .sized_off_screen(ctx)
             .show(ctx, |ui| {
-                menu_frame(&t).show(ui, |ui| {
+                super::scroll::menu(ui, menu_frame(&t), |ui| {
                     // Discord's "More Options" is a little wider (its labels are long).
                     let width = if kind == VoiceMenuKind::CallMore { 256.0 } else { MENU_W };
                     ui.set_width(width - 2.0 * PAD);
@@ -1036,7 +1036,7 @@ impl RustCord {
                 }
                 Act::Invite => {
                     if let Some(c) = call_channel {
-                        self.open_invite(c);
+                        self.open_invite(c, "Voice Channel Call Menu Item");
                     }
                     close = true;
                 }

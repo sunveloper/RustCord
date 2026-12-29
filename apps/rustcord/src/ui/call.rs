@@ -67,8 +67,10 @@ struct Tile {
     /// Someone's stream you don't watch, while you watch another: Discord's
     /// "Start watching multiple streams" beside Watch Stream.
     beside: bool,
-    /// A stream you watch, playing in this tile: whether it's muted for you
-    /// (its Options and Mute buttons).
+    /// A stream you watch in this tile, not on the stage: Stop Watching.
+    watched: bool,
+    /// Such a stream, once it plays: whether it's muted for you (its Options
+    /// and Mute buttons).
     stream_muted: Option<bool>,
     /// USRBG banner behind the person's tile, when the plugin supplies one.
     background: Option<String>,
@@ -77,6 +79,7 @@ struct Tile {
 /// What a tile's own buttons asked for.
 enum TileAct {
     Beside,
+    Stop,
     Mute,
     Options(egui::Pos2),
     /// A person's Options button: their menu, as a right-click opens it.
@@ -98,6 +101,7 @@ fn tiles_of(person: Tile, live: bool) -> impl Iterator<Item = Tile> {
         me: person.me,
         ringing: person.ringing,
         beside: false,
+        watched: false,
         stream_muted: None,
         background: None,
     });
@@ -281,7 +285,7 @@ impl RustCord {
     pub fn call_view_ui(&mut self, ui: &mut Ui, channel: Id) {
         let t = self.theme.clone();
         let full = ui.max_rect();
-        ui.painter().rect_filled(full, 0.0, Color32::BLACK);
+        ui.painter().rect_filled(full, 0.0, t.call_bg);
         let gid = self.store.channels.get(&channel).and_then(|c| c.guild_id);
         let name = self.store.channels.get(&channel).and_then(|c| c.name.clone()).unwrap_or_default();
         let in_call = self.voice.as_ref().is_some_and(|v| v.channel == channel);
@@ -421,7 +425,7 @@ impl RustCord {
             }
         }
         if invite {
-            self.open_invite(channel);
+            self.open_invite(channel, "Voice Channel UI Invite Button");
         }
     }
 
@@ -546,25 +550,22 @@ impl RustCord {
                 // (Empty until their name arrives: the tile shows a stand-in bar.)
                 let name = nick.or_else(|| user.as_ref().map(|u| crate::streamer::name(u).into_owned())).unwrap_or_default();
                 let profile = self.profiles.get(&(id, gid)).or_else(|| self.profiles.get(&(id, None))).and_then(|r| r.as_ref().ok());
-                // As Discord: the profile theme's colours, or the banner colour, or
-                // the avatar's own colour (as a banner-less profile has it).
+                // As Discord: their profile theme's colours where RustCord has
+                // their profile (none is fetched for this), else the avatar's own.
                 let theme = profile.and_then(|p| p.theme_colors());
                 let color = theme
-                    .map(|(a, _)| a)
-                    .or_else(|| profile.and_then(|p| p.accent_color()))
-                    .or_else(|| user.as_ref().and_then(|u| u.accent_color))
-                    .map(rgb)
+                    .map(|(a, _)| rgb(a))
                     .or_else(|| user.as_ref().and_then(avatar_colour))
                     .unwrap_or_else(|| rgb(TILE_COLORS[(id.0 >> 22) as usize % TILE_COLORS.len()]));
                 let color2 = theme.map(|(_, b)| rgb(b));
                 let flags = self.store.voice_flags_in(channel, id);
-                let (muted, deafened) = if Some(id) == me { (self.self_mute || self.self_deaf, self.self_deaf) } else { (flags.muted, flags.deafened) };
+                let (muted, deafened) = if Some(id) == me { (self.mic_off(), self.self_deaf) } else { (flags.muted, flags.deafened) };
                 let me_tile = Some(id) == me;
                 let live = !ringing && if me_tile { self.go_live.as_ref().is_some_and(|g| g.channel == channel) } else { flags.streaming || self.watching.iter().any(|w| w.channel == channel && w.streamer == id) };
                 let speaking = !ringing && self.is_speaking(id);
                 let person = Rc::new(Person { user, name, color, color2 });
                 let background = self.usrbg_voice_background(id);
-                tiles_of(Tile { id, person, muted, deafened, server: flags.server_muted, speaking, screen: false, stream_preview: None, preview: None, me: me_tile, ringing, beside: false, stream_muted: None, background }, live)
+                tiles_of(Tile { id, person, muted, deafened, server: flags.server_muted, speaking, screen: false, stream_preview: None, preview: None, me: me_tile, ringing, beside: false, watched: false, stream_muted: None, background }, live)
             })
             .collect()
     }
@@ -629,6 +630,7 @@ impl RustCord {
                 }
                 // The stage's stream has its sound and options in the bar.
                 if Some(tile.id) != on_stage {
+                    tile.watched = true;
                     tile.stream_muted = frame.is_some().then(|| self.watch_muted(tile.id));
                 }
             } else {
@@ -656,10 +658,6 @@ impl RustCord {
             }
             return false;
         }
-        // Small calls: fetch profiles for their colours.
-        if tiles.len() <= 8 {
-            self.profiles_wanted.borrow_mut().extend(tiles.iter().filter(|t| t.person.user.is_some()).map(|t| (t.id, gid)));
-        }
         let alone = tiles.iter().filter(|t| !t.screen).count() <= 1;
         // Room under a lone tile for "Invite to Voice".
         let below = if alone && can_invite { 64.0 } else { 0.0 };
@@ -670,34 +668,41 @@ impl RustCord {
         let mut menu: Option<(super::voice_menu::VoiceMenuKind, egui::Pos2)> = None;
         let mut tile_act: Option<(Id, TileAct)> = None;
         let mut grid_bottom = area.bottom() - below;
+        let mut place = |ui: &mut Ui, i: usize, rect: Rect| {
+            let tile = &tiles[i];
+            let resp = paint_tile(ui, t, rect, tile, tile.screen && watched.iter().any(|(s, _)| *s == tile.id), false, names);
+            if tile.screen {
+                self.stream_overlay(ui, rect, (!tile.me).then_some(tile.id));
+            }
+            if let Some(act) = tile_buttons(ui, rect, tile, names) {
+                tile_act = Some((tile.id, act));
+            }
+            let at = resp.interact_pointer_pos().unwrap_or(rect.min);
+            if resp.clicked() {
+                clicked = Some((i, at));
+            }
+            if resp.secondary_clicked() {
+                menu = Some((tile_menu(tile.screen && tile.me, tile.id, channel), at));
+            }
+        };
+        let small = vec2(MIN_TILE_W, MIN_TILE_W * 9.0 / 16.0);
         if size.x >= MIN_TILE_W {
             let rows = n.div_ceil(cols);
             let total_h = rows as f32 * size.y + (rows - 1) as f32 * TILE_GAP;
             let top = area.center().y - (total_h + below) / 2.0;
             grid_bottom = top + total_h;
-            for (i, tile) in tiles.iter().enumerate() {
+            for i in 0..n {
                 let (row, col) = (i / cols, i % cols);
                 let in_row = if row == rows - 1 { n - row * cols } else { cols };
                 let row_w = in_row as f32 * size.x + (in_row - 1) as f32 * TILE_GAP;
                 let min = pos2(grid.center().x - row_w / 2.0 + col as f32 * (size.x + TILE_GAP), top + row as f32 * (size.y + TILE_GAP));
-                let rect = Rect::from_min_size(min, size);
-                let resp = paint_tile(ui, t, rect, tile, tile.screen && watched.iter().any(|(s, _)| *s == tile.id), false, names);
-                if tile.screen {
-                    self.stream_overlay(ui, rect, (!tile.me).then_some(tile.id));
-                }
-                if let Some(act) = tile_buttons(ui, rect, tile, names) {
-                    tile_act = Some((tile.id, act));
-                }
-                if resp.clicked() {
-                    clicked = Some((i, resp.interact_pointer_pos().unwrap_or(min)));
-                }
-                if resp.secondary_clicked() {
-                    menu = Some((tile_menu(tile.screen && tile.me, tile.id, channel), resp.interact_pointer_pos().unwrap_or(min)));
-                }
+                place(ui, i, Rect::from_min_size(min, size));
             }
+        } else if grid.height() < 2.0 * small.y + TILE_GAP {
+            tile_row(ui, grid, n, place);
         } else {
             // Many people: fixed-size tiles that scroll.
-            let size = vec2(MIN_TILE_W, MIN_TILE_W * 9.0 / 16.0);
+            let size = small;
             let cols = (((area.width() + TILE_GAP) / (size.x + TILE_GAP)).floor() as usize).max(1);
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
             crate::ui::scroll::vertical().id_salt("call_tiles").auto_shrink([false, false]).show(&mut child, |ui| {
@@ -705,22 +710,9 @@ impl RustCord {
                 let row_w = cols as f32 * size.x + (cols - 1) as f32 * TILE_GAP;
                 let (space, _) = ui.allocate_exact_size(vec2(ui.available_width(), rows as f32 * (size.y + TILE_GAP)), Sense::hover());
                 let left = space.center().x - row_w / 2.0;
-                for (i, tile) in tiles.iter().enumerate() {
+                for i in 0..n {
                     let min = pos2(left + (i % cols) as f32 * (size.x + TILE_GAP), space.top() + (i / cols) as f32 * (size.y + TILE_GAP));
-                    let rect = Rect::from_min_size(min, size);
-                    let resp = paint_tile(ui, t, rect, tile, tile.screen && watched.iter().any(|(s, _)| *s == tile.id), false, names);
-                    if tile.screen {
-                        self.stream_overlay(ui, rect, (!tile.me).then_some(tile.id));
-                    }
-                    if let Some(act) = tile_buttons(ui, rect, tile, names) {
-                        tile_act = Some((tile.id, act));
-                    }
-                    if resp.clicked() {
-                        clicked = Some((i, resp.interact_pointer_pos().unwrap_or(min)));
-                    }
-                    if resp.secondary_clicked() {
-                        menu = Some((tile_menu(tile.screen && tile.me, tile.id, channel), resp.interact_pointer_pos().unwrap_or(min)));
-                    }
+                    place(ui, i, Rect::from_min_size(min, size));
                 }
             });
         }
@@ -729,6 +721,7 @@ impl RustCord {
         }
         match tile_act {
             Some((uid, TileAct::Beside)) => self.watch_stream_beside(uid),
+            Some((uid, TileAct::Stop)) => self.stop_watch(uid),
             Some((uid, TileAct::Mute)) => self.toggle_watch_mute(uid),
             Some((uid, TileAct::Options(at))) => self.toggle_voice_menu(super::voice_menu::VoiceMenuKind::Stream(uid), Rect::from_min_size(at, vec2(1.0, 1.0))),
             Some((uid, TileAct::Menu(button))) => self.toggle_voice_menu(super::voice_menu::VoiceMenuKind::User(uid, channel), button),
@@ -776,7 +769,7 @@ impl RustCord {
         }
         let text = match super::chat::reply_placeholder(msg) {
             Some(placeholder) => placeholder.to_string(),
-            None => self.readable_mentions(msg.guild_id, channel, msg.content.lines().find(|l| !l.trim().is_empty()).unwrap_or_default()),
+            None => self.readable_mentions(msg.guild_id, channel, &msg.content).lines().find(|l| !l.trim().is_empty()).unwrap_or_default().to_string(),
         };
         self.golive_ui.message_previews.push(msg, text);
     }
@@ -942,14 +935,21 @@ impl RustCord {
         use super::voice_menu::{chevron, left_half, right_half, VoiceMenuKind, MUTED_RED};
         self.voice_ui.menu_drawn = ui.ctx().cumulative_pass_nr();
         let server_mute = self.server_muted_me().0;
-        let muted = self.self_mute || self.self_deaf || server_mute;
+        let muted = self.mic_off() || server_mute;
         let cy = bar.center().y;
         let (btn, gap, pad) = (40.0, 8.0, 4.0);
         let group1_w = btn + 20.0 + gap + btn + pad * 2.0;
         let group2_w = btn * 3.0 + gap * 2.0 + pad * 2.0;
         let hang_w = 66.0;
         let total = group1_w + 12.0 + group2_w + 12.0 + hang_w;
-        let mut x = bar.center().x - total / 2.0;
+        // Centred, but clear of what stands at the ends (in a narrow window the
+        // stream's buttons reached under the red one).
+        let ends = match (self.camera.focused.is_some() || self.golive_ui.own_stage, self.focused_watch().is_some(), self.golive_ui.stream_grid) {
+            (true, _, _) | (_, true, true) => 2.0,
+            (_, true, false) => 3.0,
+            _ => 0.0,
+        };
+        let mut x = centred_between(bar, total, if can_invite { 52.0 } else { 8.0 }, if ends > 0.0 { 16.0 + 46.0 * ends } else { 8.0 });
         let group = |ui: &mut Ui, r: Rect| {
             ui.painter().rect_filled(r, 12.0, SECTION_BG);
             ui.painter().rect_stroke(r, 12.0, Stroke::new(1.0_f32, SECTION_BORDER));
@@ -973,7 +973,7 @@ impl RustCord {
         let color = if muted { MUTED_RED } else { Color32::WHITE };
         ui.painter().text(mic.center(), Align2::CENTER_CENTER, if muted { MIC_OFF } else { icon::MIC }, icon_font(24.0), color);
         ui.painter().text(nub.center(), Align2::CENTER_CENTER, chevron(open), icon_font(10.0), color);
-        if mr.on_hover_text(crate::i18n::tr(if server_mute { "Server Muted" } else if muted { "Unmute" } else { "Mute" })).clicked() {
+        if mr.on_hover_text(crate::i18n::tr(self.mic_button_tip())).clicked() {
             self.toggle_self_mute();
         }
         let group_rect = mic.union(nub);
@@ -1066,7 +1066,7 @@ impl RustCord {
             ui.painter().text(inv.center(), Align2::CENTER_CENTER, ADD_PERSON, icon_font(24.0), if r.hovered() { Color32::WHITE } else { t.interactive_normal });
             if r.on_hover_text(crate::i18n::tr("Invite")).clicked() {
                 if let Some(c) = self.voice.as_ref().map(|v| v.channel) {
-                    self.open_invite(c);
+                    self.open_invite(c, "Voice Channel UI Invite Button");
                 }
             }
         }
@@ -1145,6 +1145,12 @@ impl RustCord {
     }
 }
 
+/// Where something `width` wide starts in the middle of `bar`, moved aside
+/// where it would come over the `left` or `right` points taken at its ends.
+fn centred_between(bar: Rect, width: f32, left: f32, right: f32) -> f32 {
+    (bar.center().x - width / 2.0).min(bar.right() - right - width).max(bar.left() + left)
+}
+
 /// A 40 px call-bar button (Discord's rounded square). Returns the response.
 #[allow(clippy::too_many_arguments)]
 fn square_button(ui: &mut Ui, rect: Rect, id: egui::Id, fill: Color32, hover: Color32, glyph: &str, color: Color32, tip: &str) -> egui::Response {
@@ -1174,8 +1180,8 @@ fn watch_button_rects(rect: Rect, beside: bool) -> (Rect, Option<Rect>, bool) {
 }
 
 /// A tile's own buttons, drawn over it: a person's Options while hovered
-/// (and the call's controls show: `active`); on a stream, Options and Mute
-/// while you watch it there, or "Start watching multiple streams" beside
+/// (and the call's controls show: `active`); on a stream, Stop Watching,
+/// Options and Mute while you watch it there, or "Start watching multiple streams" beside
 /// Watch Stream.
 fn tile_buttons(ui: &mut Ui, rect: Rect, tile: &Tile, active: bool) -> Option<TileAct> {
     let hovered = eframe::pointer_over(ui, rect);
@@ -1190,6 +1196,9 @@ fn tile_buttons(ui: &mut Ui, rect: Rect, tile: &Tile, active: bool) -> Option<Ti
         ui.painter().rect_filled(b, 8.0, if r.hovered() { Color32::from_black_alpha(200) } else { TAG_BG });
         ui.painter().text(b.center(), Align2::CENTER_CENTER, icon::MORE, icon_font(16.0), Color32::WHITE);
         return r.on_hover_text(tip).clicked().then_some(TileAct::Menu(b));
+    }
+    if tile.watched && hovered && crate::golive::stop_watching_button(ui, rect, tile.id) {
+        return Some(TileAct::Stop);
     }
     if let Some(muted) = tile.stream_muted {
         let (toggle, options) = crate::golive::stream_buttons(ui, rect, tile.id, muted, hovered);
@@ -1207,6 +1216,54 @@ fn tile_buttons(ui: &mut Ui, rect: Rect, tile: &Tile, active: bool) -> Option<Ti
     p.rect_stroke(eye, 10.0, Stroke::new(1.0_f32, rgba(255, 255, 255, if r.hovered() { 70 } else { 28 })));
     crate::golive::paint_eye_plus(p, eye.center(), eye.height() * 0.55, Color32::WHITE);
     r.on_hover_text(tip).clicked().then_some(TileAct::Beside)
+}
+
+/// `n` tiles in one row, as under a stream on the stage: in the middle, or, when
+/// they don't all fit, moved along by the wheel and the arrows at both ends.
+fn tile_row(ui: &mut Ui, area: Rect, n: usize, mut place: impl FnMut(&mut Ui, usize, Rect)) {
+    let height = area.height().min(MIN_TILE_W * 9.0 / 16.0);
+    let size = vec2(height * 16.0 / 9.0, height);
+    let step = size.x + TILE_GAP;
+    let width = n as f32 * step - TILE_GAP;
+    let over = (width - area.width()).max(0.0);
+    let id = egui::Id::new("call_tile_row");
+    let ctx = ui.ctx().clone();
+    let mut to = ctx.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0).clamp(0.0, over);
+    if over > 0.0 && eframe::pointer_over(ui, area) {
+        let wheel = ctx.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta));
+        to = (to - wheel.x - wheel.y).clamp(0.0, over);
+    }
+    let still = super::REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed);
+    let at = if still { to } else { ctx.animate_value_with_time(id, to, 0.2) };
+    let left = if over > 0.0 { area.left() - at } else { area.center().x - width / 2.0 };
+    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(area));
+    row.set_clip_rect(area.expand2(vec2(0.0, 2.0)).intersect(ui.clip_rect()));
+    for i in 0..n {
+        let rect = Rect::from_min_size(pos2(left + i as f32 * step, area.center().y - size.y / 2.0), size);
+        if rect.intersects(area) {
+            place(&mut row, i, rect);
+        }
+    }
+    let page = ((area.width() / step).floor() * step).max(step);
+    for (glyph, label, x, more, by) in [
+        (icon::CHEVRON_SMALL_LEFT, "Previous", area.left() + 24.0, to > 0.5, -page),
+        (icon::CHEVRON_SMALL_RIGHT, "Next", area.right() - 24.0, to < over - 0.5, page),
+    ] {
+        if !more {
+            continue;
+        }
+        let button = Rect::from_center_size(pos2(x, area.center().y), vec2(36.0, 36.0));
+        let r = ui.interact(button, id.with(glyph), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        let fill = if r.hovered() { Color32::from_rgb(0x3f, 0x40, 0x47) } else { Color32::from_rgb(0x2b, 0x2d, 0x31) };
+        ui.painter().circle(button.center(), 18.0, fill, Stroke::new(1.0_f32, Color32::from_white_alpha(20)));
+        ui.painter().text(button.center(), Align2::CENTER_CENTER, glyph, icon_font(20.0), Color32::WHITE);
+        super::a11y(&r, egui::WidgetType::Button, crate::i18n::tr(label));
+        if r.clicked() {
+            to = (to + by).clamp(0.0, over);
+            ctx.request_repaint();
+        }
+    }
+    ctx.data_mut(|d| d.insert_temp(id, to));
 }
 
 /// One participant: their colour, avatar (green ring while talking), name
@@ -1362,6 +1419,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_call_buttons_keep_clear_of_what_is_at_the_ends() {
+        let bar = |width: f32| Rect::from_min_size(pos2(375.0, 600.0), vec2(width, 64.0));
+        // Room enough: in the middle.
+        assert_eq!(centred_between(bar(900.0), 353.0, 52.0, 154.0), 375.0 + 450.0 - 176.5);
+        // The narrowest window: left of the stream's three buttons.
+        assert_eq!(centred_between(bar(577.0), 353.0, 52.0, 154.0), 375.0 + 577.0 - 154.0 - 353.0);
+        // Too narrow for everything: at least the left end stays free.
+        assert_eq!(centred_between(bar(400.0), 353.0, 52.0, 154.0), 375.0 + 52.0);
+    }
+
+    #[test]
     fn hiding_members_gives_the_video_more_room_and_keeps_a_restore_button() {
         for size in [vec2(960.0, 540.0), vec2(300.0, 120.0)] {
             let area = Rect::from_min_size(pos2(30.0, 40.0), size);
@@ -1413,7 +1481,7 @@ mod tests {
     #[test]
     fn a_live_person_has_a_camera_tile_and_a_stream_tile() {
         let person = Rc::new(Person { user: None, name: "a".into(), color: Color32::BLACK, color2: None });
-        let tile = || Tile { id: Id(5), person: person.clone(), muted: true, deafened: false, server: true, speaking: true, screen: false, stream_preview: None, preview: None, me: false, ringing: false, beside: false, stream_muted: None, background: None };
+        let tile = || Tile { id: Id(5), person: person.clone(), muted: true, deafened: false, server: true, speaking: true, screen: false, stream_preview: None, preview: None, me: false, ringing: false, beside: false, watched: false, stream_muted: None, background: None };
         assert_eq!(tiles_of(tile(), false).count(), 1);
         let tiles: Vec<Tile> = tiles_of(tile(), true).collect();
         assert_eq!(tiles.iter().map(|t| t.screen).collect::<Vec<_>>(), [false, true]);
@@ -1632,7 +1700,7 @@ impl RustCord {
                 }
                 if presence == Presence::InCall {
                     let flags = self.store.voice_flags_in(channel, *id);
-                    let (muted, deafened) = if is_me { (self.self_mute || self.self_deaf, self.self_deaf) } else { (flags.muted, flags.deafened) };
+                    let (muted, deafened) = if is_me { (self.mic_off(), self.self_deaf) } else { (flags.muted, flags.deafened) };
                     if muted || deafened {
                         let badge = pos2(av.right() - 8.0, av.bottom() - 8.0);
                         p.circle_filled(badge, 12.0, Color32::BLACK);

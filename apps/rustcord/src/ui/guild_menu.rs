@@ -131,6 +131,8 @@ pub(super) enum Row<A = GuildAct> {
     /// Discord's menu search control: what's typed is kept under `id` (see
     /// [`menu_query`]), the menu built from it the next frame.
     Search { id: egui::Id, hint: String },
+    /// A row with its keyboard shortcut at the end ("Ctrl+V").
+    Key { label: String, keys: String, act: A },
     /// An app's command: its app's icon (`image`), the name, and Discord's
     /// send arrow at the end.
     Command { image: Option<String>, label: String, act: A },
@@ -470,7 +472,7 @@ impl RustCord {
                     .filter(|c| self.store.channels.get(c).is_some_and(|c| c.guild_id == Some(g)))
                     .or_else(|| self.store.first_text_channel(Some(g)));
                 if let Some(ch) = ch {
-                    self.open_invite(ch);
+                    self.open_invite(ch, "Guild Context Menu");
                 }
             }
             GuildAct::Mute(secs) => {
@@ -638,7 +640,7 @@ impl RustCord {
             .store
             .channels
             .values()
-            .filter(|c| c.guild_id.is_some_and(|g| guilds.contains(&g)) && (self.store.is_unread(c.id) || self.store.mentions(c.id) > 0))
+            .filter(|c| c.guild_id.is_some_and(|g| guilds.contains(&g)) && (self.store.has_news(c, c.guild_id.and_then(|g| self.store.base_perms(g))) || self.store.mentions(c.id) > 0))
             .map(|c| c.id)
             .collect();
         if self.new_since.is_some_and(|n| self.store.channels.get(&n.channel).is_some_and(|c| c.guild_id.is_some_and(|g| guilds.contains(&g)))) {
@@ -655,8 +657,8 @@ impl RustCord {
             if self.new_since.is_some_and(|n| n.channel == ch) {
                 self.new_since = None;
             }
-            if let Some(msg) = self.store.mark_read(ch) {
-                states.push(json!({ "channel_id": ch.to_string(), "message_id": msg.to_string(), "read_state_type": 0 }));
+            if let Some(mark) = self.store.mark_read(ch) {
+                states.push(json!({ "channel_id": ch.to_string(), "message_id": mark.msg.to_string(), "read_state_type": 0 }));
             }
         }
         // Discord's client sends at most 100 per request, one after another.
@@ -918,9 +920,9 @@ impl RustCord {
         let mut v: Vec<(Id, String, Option<u8>, bool)> = gs
             .channels
             .iter()
-            .filter(|c| self.store.channel_notify.contains_key(c) || self.store.muted_channels.contains(c))
+            .filter(|c| self.store.channel_notify.contains_key(c) || self.store.muted_itself(**c))
             .filter_map(|c| self.store.channels.get(c))
-            .map(|c| (c.id, override_label(c), self.store.channel_notify.get(&c.id).copied(), self.store.muted_channels.contains(&c.id)))
+            .map(|c| (c.id, override_label(c), self.store.channel_notify.get(&c.id).copied(), self.store.muted_itself(c.id)))
             .collect();
         v.sort_by(|a, b| a.1.cmp(&b.1));
         v
@@ -1284,7 +1286,7 @@ pub(super) fn draw_menu_at<A: Copy>(ctx: &egui::Context, t: &Theme, id: egui::Id
     // Like Discord's popouts, a menu stays 8 px inside the window.
     let bounds = ctx.screen_rect().shrink(8.0);
     let area = egui::Area::new(id).order(order).fixed_pos(at).constrain_to(bounds).show(ctx, |ui| {
-        super::ctx_menu_frame(t).show(ui, |ui| {
+        super::scroll::menu(ui, super::ctx_menu_frame(t), |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.set_width(width);
             for (i, row) in rows.iter().enumerate() {
@@ -1339,6 +1341,17 @@ pub(super) fn draw_menu_at<A: Copy>(ctx: &egui::Context, t: &Theme, id: egui::Id
                             Some(s) => sub_row(ui, t, *glyph, label, s, None, *enabled),
                             None => super::ctx_row(ui, t, *glyph, label, None, *danger, *enabled),
                         };
+                        if resp.hovered() {
+                            hovered_row = Some(i);
+                        }
+                        if resp.clicked() {
+                            *picked = Some(*act);
+                        }
+                    }
+                    Row::Key { label, keys, act } => {
+                        let resp = super::ctx_row(ui, t, None, label, None, false, true);
+                        let color = if resp.hovered() { t.interactive_hover } else { t.text_muted };
+                        ui.painter().text(pos2(resp.rect.right() - 8.0, resp.rect.center().y), Align2::RIGHT_CENTER, keys, FontId::proportional(12.0), color);
                         if resp.hovered() {
                             hovered_row = Some(i);
                         }
@@ -1427,6 +1440,7 @@ fn menu_width<A>(ctx: &egui::Context, rows: &[Row<A>]) -> f32 {
             Row::Item { glyph, label, sub, .. } => text(label).max(second(sub)) + icon(glyph),
             Row::Check { glyph, label, .. } | Row::Sub { glyph, label, .. } => text(label) + 28.0 + icon(glyph),
             Row::Radio { label, .. } => text(label) + 28.0,
+            Row::Key { label, keys, .. } => text(label) + 24.0 + ctx.fonts(|f| f.layout_no_wrap(keys.clone(), FontId::proportional(12.0), Color32::WHITE).size().x),
             Row::Label(label) => text(label),
             Row::Command { image, label, .. } => text(label) + 28.0 + if image.is_some() { 28.0 } else { 0.0 },
             Row::Search { .. } => 200.0,

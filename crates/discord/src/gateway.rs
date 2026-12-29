@@ -558,6 +558,9 @@ mod ready_lite {
             "resume_gateway_url", "auth_token",
             // The account's experiment variants (what the Nitro Home shows).
             "apex_experiments",
+            // Your linked accounts (is Spotify among them?). They hold tokens:
+            // the app takes them out before READY is kept for the next start.
+            "connected_accounts",
         ],
         nested: &[("guilds", &GUILD)],
         as_text: &[],
@@ -725,11 +728,7 @@ where
     for (name, value) in crate::fingerprint::websocket_headers() {
         request = request.header(name, value);
     }
-    let mut order = wreq::header::OrigHeaderMap::with_capacity(crate::fingerprint::WEBSOCKET_HEADER_ORDER.len());
-    for name in crate::fingerprint::WEBSOCKET_HEADER_ORDER {
-        order.insert(name);
-    }
-    let request = request.orig_headers(order);
+    let request = request.orig_headers(crate::fingerprint::header_order(&crate::fingerprint::WEBSOCKET_HEADER_ORDER));
     let connect = async { request.send().await?.into_websocket().await };
     let ws = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
         Ok(Ok(ws)) => ws,
@@ -903,9 +902,13 @@ where
                     let code = frame.map(|f| u16::from(f.code)).unwrap_or(1000);
                     // Discord's reason says which check failed (as for 4004).
                     log::info!("gateway: Discord closed the connection: {code} {reason}");
-                    if code == 4002 {
-                        // Discord couldn't take something RustCord sent: say what.
-                        log::warn!("gateway: last payloads sent before the 4002:");
+                    if matches!(code, 4003 | 4004) {
+                        crate::guard::log_trail();
+                    }
+                    if matches!(code, 4002..=4004) {
+                        // Discord couldn't take something RustCord sent, or
+                        // ended the login: say what went out before.
+                        log::warn!("gateway: last payloads sent before the {code}:");
                         // (The payloads themselves stay out of the log file:
                         // they can hold a custom status or a search.)
                         for (op, len, preview) in &st.recent {
