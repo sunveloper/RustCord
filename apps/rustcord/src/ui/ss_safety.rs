@@ -51,7 +51,7 @@ fn tag_guild_patch(g: Id) -> String {
 /// PATCH the server with `body`. The answer (the whole server) replaces
 /// the cached GET /guilds/{g}; see [`RustCord::poll_guild_patch`].
 pub(super) fn patch_guild(acts: &mut Vec<Act>, g: Id, body: Value) {
-    acts.push(run(move |app| app.api(&tag_guild_patch(g), Method::PATCH, format!("/guilds/{g}"), Some(body))));
+    acts.push(run(move |app| app.ss_patch_guild(g, body)));
 }
 
 /// Is `feature` in a server object's `features`?
@@ -191,6 +191,11 @@ impl RustCord {
         if self.api_result(&tag).is_none() && !self.api_busy(&tag) {
             acts.push(run(move |app| app.api_get_once(&tag, path)));
         }
+    }
+
+    /// [`patch_guild`], where the app itself is at hand.
+    pub(super) fn ss_patch_guild(&mut self, g: Id, body: Value) {
+        self.api(&tag_guild_patch(g), Method::PATCH, format!("/guilds/{g}"), Some(body));
     }
 
     /// A server PATCH from [`patch_guild`] is on its way.
@@ -365,14 +370,7 @@ impl RustCord {
                 }
             }
             Err(e) => {
-                let lower = e.to_lowercase();
-                // Discord asks the owner to confirm with their 2FA code (60003),
-                // which only its own client can prompt for.
-                let text = if lower.contains("two factor") || lower.contains("two-factor") || lower.contains("mfa") || e.contains("60003") {
-                    trf("Discord wants your two-factor code to change this, which RustCord can't ask for yet. Change it on discord.com. ({e})", &[("e", &e)])
-                } else {
-                    trf("Couldn't change the 2FA requirement: {e}", &[("e", &e)])
-                };
+                let text = trf("Couldn't change the 2FA requirement: {e}", &[("e", &e)]);
                 self.ctx.data_mut(|d| d.insert_temp(mfa_error_id(g), text.clone()));
                 self.toast(text, true);
             }
@@ -384,6 +382,11 @@ impl RustCord {
 
 /// Entries per page (Discord's own client asks for 50).
 const AUDIT_PAGE: usize = 50;
+
+/// What Discord calls an entry of the audit log, by its `action_type`.
+pub(crate) fn audit_action(kind: u64) -> &'static str {
+    ACTIONS.iter().find(|(n, _)| *n == kind).map_or("another change", |(_, label)| *label)
+}
 
 /// Discord's "Filter by Action" list: (action_type, label).
 const ACTIONS: &[(u64, &str)] = &[

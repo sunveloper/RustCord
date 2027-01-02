@@ -8,8 +8,8 @@
 //! a `0 2px 8px` shadow, 4 px padding and 40 px rows with 4 px corners, the
 //! picked row tinted and ticked on the right.
 //!
-//! The API follows egui's `ComboBox` (long text ends in "…"), with
-//! [`option`] / [`option_value`] for the rows.
+//! The API follows egui's `ComboBox` (long text ends in "…", and shows whole
+//! on hover), with [`option`] / [`option_value`] for the rows.
 
 use crate::style::{icon, Theme};
 use eframe::egui::{
@@ -19,7 +19,7 @@ use eframe::egui::{
 use std::sync::Arc;
 
 /// A row's height (and the field's, by default).
-const ROW: f32 = 40.0;
+pub const ROW: f32 = 40.0;
 
 /// Where `Theme::apply` leaves the theme for widgets nobody hands one to.
 pub fn theme_id() -> egui::Id {
@@ -55,6 +55,17 @@ fn one_line(ui: &Ui, t: &Theme, text: WidgetText, max_w: f32) -> Arc<egui::Galle
     ui.fonts(|f| f.layout_job(job))
 }
 
+/// The whole of a text [`one_line`] had to cut, in a tooltip.
+fn whole_on_hover(resp: Response, galley: &egui::Galley) -> Response {
+    if galley.elided {
+        resp.on_hover_ui(|ui| {
+            ui.label(galley.text());
+        })
+    } else {
+        resp
+    }
+}
+
 /// Discord's tick (its 24 px check path, drawn as a stroke).
 pub fn paint_tick(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
     let s = size / 24.0;
@@ -75,12 +86,20 @@ pub struct Select {
     list_height: f32,
     field_height: f32,
     text: WidgetText,
-    emoji: Option<String>,
+    lead: Option<Lead>,
+}
+
+/// What stands before a text.
+enum Lead {
+    /// An emoji (a language's flag).
+    Emoji(String),
+    /// A dot in a colour.
+    Dot(Color32),
 }
 
 impl Select {
     pub fn from_id_salt(salt: impl std::hash::Hash) -> Self {
-        Self { salt: egui::Id::new(salt), width: None, list_height: 5.0 * ROW, field_height: ROW, text: WidgetText::default(), emoji: None }
+        Self { salt: egui::Id::new(salt), width: None, list_height: 5.0 * ROW, field_height: ROW, text: WidgetText::default(), lead: None }
     }
 
     /// The field's width (default: all there is).
@@ -108,7 +127,13 @@ impl Select {
 
     /// An emoji drawn before the field's text (a language's flag).
     pub fn selected_emoji(mut self, emoji: &str) -> Self {
-        self.emoji = Some(emoji.to_string());
+        self.lead = Some(Lead::Emoji(emoji.to_string()));
+        self
+    }
+
+    /// A dot in `color` before the field's text.
+    pub fn selected_dot(mut self, color: Color32) -> Self {
+        self.lead = Some(Lead::Dot(color));
         self
     }
 
@@ -119,7 +144,7 @@ impl Select {
         let id = ui.make_persistent_id(self.salt);
         let w = self.width.unwrap_or_else(|| ui.available_width()).max(48.0);
         let (rect, resp) = ui.allocate_exact_size(vec2(w, self.field_height), Sense::click());
-        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+        let mut resp = resp.on_hover_cursor(CursorIcon::PointingHand);
         let opening = resp.clicked() && !ui.memory(|m| m.is_popup_open(id));
         if resp.clicked() {
             ui.memory_mut(|m| m.toggle_popup(id));
@@ -135,8 +160,11 @@ impl Select {
             } else {
                 p.rect_stroke(rect.shrink(0.5), 8.0, Stroke::new(1.0_f32, crate::style::overlay(0.2)));
             }
-            let x = rect.left() + 13.0 + self.emoji.as_deref().map_or(0.0, |e| paint_emoji(ui, e, pos2(rect.left() + 13.0, rect.center().y)));
+            let x = rect.left() + 13.0 + self.lead.as_ref().map_or(0.0, |lead| paint_lead(ui, &t, lead, pos2(rect.left() + 13.0, rect.center().y)));
             let galley = one_line(ui, &t, self.text, rect.right() - 40.0 - x);
+            if !open {
+                resp = whole_on_hover(resp, &galley);
+            }
             ui.painter().galley(pos2(x, rect.center().y - galley.size().y / 2.0), galley, t.header_primary);
             super::paint_icon(p, Rect::from_center_size(pos2(rect.right() - 21.0, rect.center().y), vec2(20.0, 20.0)), icon::CHEVRON_DOWN, t.header_primary);
         }
@@ -198,12 +226,17 @@ impl Select {
     }
 }
 
-/// A 20 px colour emoji with its left edge at `left` (vertically centred
-/// there); returns the room it takes, gap included.
-fn paint_emoji(ui: &Ui, emoji: &str, left: egui::Pos2) -> f32 {
+/// A 20 px colour emoji, or a dot in the same room, with its left edge at `left` (vertically
+/// centred there); returns the room it takes, gap included.
+fn paint_lead(ui: &Ui, t: &Theme, lead: &Lead, left: egui::Pos2) -> f32 {
     let r = Rect::from_min_size(pos2(left.x, left.y - 10.0), vec2(20.0, 20.0));
     if ui.is_rect_visible(r) {
-        egui::Image::new(crate::emoji::twemoji_url(emoji)).paint_at(ui, r);
+        match lead {
+            Lead::Emoji(emoji) => egui::Image::new(crate::emoji::twemoji_url(emoji)).paint_at(ui, r),
+            Lead::Dot(color) => {
+                ui.painter().circle(r.center(), 7.0, *color, Stroke::new(1.0_f32, t.border_subtle));
+            }
+        }
     }
     20.0 + 8.0
 }
@@ -215,15 +248,20 @@ pub fn option(ui: &mut Ui, selected: bool, text: impl Into<WidgetText>) -> Respo
 
 /// A row with an emoji before its text (a language's flag).
 pub fn option_emoji(ui: &mut Ui, selected: bool, emoji: &str, text: impl Into<WidgetText>) -> Response {
-    option_row(ui, selected, Some(emoji), text.into())
+    option_row(ui, selected, Some(Lead::Emoji(emoji.to_string())), text.into())
 }
 
-fn option_row(ui: &mut Ui, selected: bool, emoji: Option<&str>, text: WidgetText) -> Response {
+/// A row with a dot in `color` before its text.
+pub fn option_dot(ui: &mut Ui, selected: bool, color: Color32, text: impl Into<WidgetText>) -> Response {
+    option_row(ui, selected, Some(Lead::Dot(color)), text.into())
+}
+
+fn option_row(ui: &mut Ui, selected: bool, lead: Option<Lead>, text: WidgetText) -> Response {
     let t = theme(ui.ctx());
     let w = ui.available_width();
-    let lead = if emoji.is_some() { 28.0 } else { 0.0 };
-    let galley = one_line(ui, &t, text, w - 8.0 - lead - 32.0);
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, ROW), Sense::click());
+    let beside = if lead.is_some() { 28.0 } else { 0.0 };
+    let galley = one_line(ui, &t, text, w - 8.0 - beside - 32.0);
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(w, ROW), Sense::click());
     if ui.is_rect_visible(rect) {
         let fill = if selected {
             t.controls.active
@@ -234,10 +272,11 @@ fn option_row(ui: &mut Ui, selected: bool, emoji: Option<&str>, text: WidgetText
         };
         let p = ui.painter();
         p.rect_filled(rect, 4.0, fill);
-        if let Some(e) = emoji {
-            paint_emoji(ui, e, pos2(rect.left() + 8.0, rect.center().y));
+        if let Some(lead) = &lead {
+            paint_lead(ui, &t, lead, pos2(rect.left() + 8.0, rect.center().y));
         }
-        p.galley(pos2(rect.left() + 8.0 + lead, rect.center().y - galley.size().y / 2.0), galley, t.header_primary);
+        resp = whole_on_hover(resp, &galley);
+        p.galley(pos2(rect.left() + 8.0 + beside, rect.center().y - galley.size().y / 2.0), galley, t.header_primary);
         if selected {
             paint_tick(p, pos2(rect.right() - 14.0, rect.center().y), 20.0, t.header_primary);
         }
@@ -338,5 +377,53 @@ mod tests {
         assert!(ctx.memory(|m| m.any_popup_open()), "the click opened the list");
         let on_list = pos2(100.0, 70.0);
         assert!(ctx.layer_id_at(on_list).is_some_and(|l| l.id != egui::Id::new("dialog")), "the list is on top of the dialog");
+    }
+
+    /// The texts drawn whole after the pointer rested at `at`, on a select
+    /// whose field and second row are `long`, `open` or not.
+    fn drawn_after_hover(long: &str, open: bool, at: Pos2) -> Vec<String> {
+        let ctx = Context::default();
+        crate::style::install_fonts(&ctx);
+        let field = pos2(100.0, 20.0);
+        let mut steps = vec![(field, None), (field, None)];
+        if open {
+            steps.extend([(field, Some(true)), (field, Some(false))]);
+        }
+        steps.extend([(at, None); 20]);
+        let mut texts = Vec::new();
+        // (50 ms apart: egui sees the pointer move over a tenth of a second.)
+        for (n, (at, pressed)) in steps.into_iter().enumerate() {
+            let mut events = vec![Event::PointerMoved(at)];
+            if let Some(pressed) = pressed {
+                events.push(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            }
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(n as f64 * 0.05), events, ..Default::default() };
+            let out = ctx.run(input, |ctx| {
+                Area::new(egui::Id::new("dialog")).order(Order::Foreground).fixed_pos(Pos2::ZERO).show(ctx, |ui| {
+                    ui.set_min_size(vec2(600.0, 500.0));
+                    Select::from_id_salt("pick").width(196.0).selected_text(long).show_ui(ui, |ui| {
+                        option(ui, false, "One");
+                        option(ui, true, long);
+                    });
+                });
+            });
+            texts = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if !t.galley.elided => Some(t.galley.text().to_string()),
+                _ => None,
+            }).collect();
+        }
+        texts
+    }
+
+    /// A text cut by "…" shows whole in a tooltip, on the field and in the
+    /// list (#655); one that fits has none.
+    #[test]
+    fn a_cut_text_shows_whole_on_hover() {
+        let long = "Проверять сообщения от пользователей не в друзьях";
+        let (field, second_row) = (pos2(100.0, 20.0), pos2(100.0, 110.0));
+        assert!(drawn_after_hover(long, false, field).iter().any(|t| t == long), "on the field");
+        assert!(drawn_after_hover(long, true, second_row).iter().any(|t| t == long), "in the list");
+        assert!(!drawn_after_hover(long, false, pos2(500.0, 400.0)).iter().any(|t| t == long), "nothing without the pointer");
+        assert_eq!(drawn_after_hover("Two", false, field).iter().filter(|t| *t == "Two").count(), 1, "no tooltip for a text that fits");
     }
 }

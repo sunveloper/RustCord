@@ -2,12 +2,12 @@
 //! suggestions under it and the filter beside it, and which category and
 //! plugin window are open.
 //!
-//! A plugin matches when every word typed is found in it: in its name (or
-//! its Vencord original's), its authors, one of its settings or its
-//! description. Names rank first: the whole name, then its start, the start
-//! of a word inside it ("gif" in BetterGifPicker), anywhere in it, and last
-//! its letters in order ("bgp"). A single letter only counts at the start of
-//! a word, so typing "e" doesn't match every plugin.
+//! A plugin matches when every word typed is found in it: in its name (as
+//! shown, as in the code, or its Vencord original's), its authors, one of its
+//! settings or its description. Names rank first: the whole name, then its
+//! start, the start of a word inside it ("gif" in Better GIF Picker), anywhere
+//! in it, and last its letters in order ("bgp"). A single letter only counts at
+//! the start of a word, so typing "e" doesn't match every plugin.
 
 use crate::style::{icon, icon_font, Theme};
 use eframe::egui::{self, pos2, text::LayoutJob, vec2, Align2, Color32, CursorIcon, FontId, Frame, Key, Modifiers, Order, Rect, Sense, Shadow, Stroke, TextEdit, TextFormat, Ui, UiBuilder};
@@ -91,8 +91,10 @@ pub struct Hit {
 
 /// What a plugin is searched by.
 pub struct Fields<'a> {
+    /// Its name as shown.
     pub name: &'a str,
-    pub vencord: Option<&'a str>,
+    /// Its name in one word, and its Vencord original's.
+    pub other_names: Vec<&'a str>,
     pub authors: &'a [&'a str],
     pub description: &'a str,
     /// Each setting's label and description.
@@ -104,8 +106,8 @@ impl<'a> Fields<'a> {
     /// language where they're translated, the name as it is.)
     pub fn of(e: &'a Entry) -> Self {
         Fields {
-            name: e.meta.name,
-            vencord: e.meta.vencord_equivalent,
+            name: &e.title,
+            other_names: [Some(e.meta.name), e.meta.vencord_equivalent].into_iter().flatten().collect(),
             authors: e.meta.authors,
             description: crate::i18n::tr(e.meta.description),
             settings: e.settings.defs().iter().map(|d| (crate::i18n::tr(d.label), crate::i18n::tr(d.description))).collect(),
@@ -113,14 +115,26 @@ impl<'a> Fields<'a> {
     }
 }
 
-/// The words of a query, lowercased.
+/// A character lowercased as one character, as `folded` and `words` both do
+/// ("İ" becomes "i", not "i" followed by a combining dot).
+fn lower(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
+}
+
+/// The words of a query, lowercased as `folded` lowercases text.
 pub fn words(query: &str) -> Vec<String> {
-    query.split_whitespace().map(str::to_lowercase).collect()
+    query.split_whitespace().map(|w| w.chars().map(lower).collect()).collect()
 }
 
 /// `s`'s characters lowercased, each with the byte range it takes in `s`.
 fn folded(s: &str) -> Vec<(Range<usize>, char)> {
-    s.char_indices().map(|(i, c)| (i..i + c.len_utf8(), c.to_lowercase().next().unwrap_or(c))).collect()
+    s.char_indices().map(|(i, c)| (i..i + c.len_utf8(), lower(c))).collect()
+}
+
+/// Whether `s`, lowercased as `folded` does, is `word`.
+fn is_folded(s: &str, word: &str) -> bool {
+    let mut chars = word.chars();
+    s.chars().map(lower).all(|c| chars.next() == Some(c)) && chars.next().is_none()
 }
 
 /// Whether a word starts at each character: after a space or punctuation, at
@@ -173,7 +187,7 @@ fn in_order(hay: &str, word: &str) -> Option<Vec<Range<usize>>> {
 /// its start, a word's start, anywhere, its letters in order.
 fn name_rank(name: &str, word: &str) -> Option<u32> {
     let found = occurrences(name, word);
-    if name.to_lowercase() == word {
+    if is_folded(name, word) {
         Some(0)
     } else if found.first().is_some_and(|(r, _)| r.start == 0) {
         Some(1)
@@ -206,8 +220,9 @@ pub fn rank(index: usize, f: &Fields, words: &[String]) -> Option<Hit> {
     let mut score = 0;
     let mut best = (u32::MAX, Place::Description);
     let mut settings = Vec::new();
+    let names = || f.other_names.iter().copied().chain([f.name]);
     for w in words {
-        let name = name_rank(f.name, w).into_iter().chain(f.vencord.and_then(|v| name_rank(v, w))).min();
+        let name = names().filter_map(|n| name_rank(n, w)).min();
         let author = f.authors.iter().filter_map(|a| text_rank(a, w, 6, 7)).min();
         let mut setting = None;
         for (i, (label, description)) in f.settings.iter().enumerate() {
@@ -228,7 +243,7 @@ pub fn rank(index: usize, f: &Fields, words: &[String]) -> Option<Hit> {
     }
     // The whole name typed with spaces ("better gif picker") is the name.
     let joined: String = words.concat();
-    if !words.is_empty() && (f.name.to_lowercase() == joined || f.vencord.is_some_and(|v| v.to_lowercase() == joined)) {
+    if !words.is_empty() && names().any(|n| is_folded(n, &joined)) {
         score = 0;
         best.1 = Place::Name;
     }
@@ -292,8 +307,12 @@ fn snippet(text: &str, words: &[String]) -> String {
 #[derive(Default)]
 pub struct PluginSearch {
     pub(super) profiles: super::plugin_profiles::Editor,
+    /// Connecting AI apps (see `mcp_page.rs`).
+    pub(super) mcp: crate::mcp::setup::Setup,
     /// "Resource Use…" is open (see `plugin_use.rs`).
     pub(super) used: bool,
+    /// "Import from Vencord…" (see `vencord_import.rs`).
+    pub(super) vencord: super::vencord_import::Import,
     pub query: String,
     pub filter: Filter,
     /// The category open (none: the front, a box for each).
@@ -314,11 +333,16 @@ pub struct PluginSearch {
 }
 
 impl PluginSearch {
+    /// Whether a window is open over the page: it takes Escape and the clicks beside it.
+    pub(super) fn dialog_open(&self) -> bool {
+        self.window.is_some() || self.profiles.open || self.used || self.vencord.open
+    }
+
     /// Whether the page takes this frame's Escape rather than the settings
     /// window: the box (to shut the suggestions or clear the text), a plugin's
     /// window, or an open category (to go back).
     pub fn takes_escape(&self, ctx: &egui::Context) -> bool {
-        (!self.query.is_empty() && ctx.memory(|m| m.has_focus(edit_id()))) || self.window.is_some() || self.open.is_some()
+        (!self.query.is_empty() && ctx.memory(|m| m.has_focus(edit_id()))) || self.dialog_open() || self.open.is_some()
     }
 
     /// The plugins to list, in order: alphabetical, or best match first while
@@ -326,7 +350,7 @@ impl PluginSearch {
     pub fn results(&self, entries: &[Entry]) -> Vec<Hit> {
         let words = words(&self.query);
         let mut hits: Vec<Hit> = entries.iter().enumerate().filter(|(_, e)| self.filter.keeps(e)).filter_map(|(i, e)| rank(i, &Fields::of(e), &words)).collect();
-        hits.sort_by_cached_key(|h| (h.score, entries[h.index].meta.name.to_lowercase()));
+        hits.sort_by_cached_key(|h| (h.score, entries[h.index].title.to_lowercase()));
         hits
     }
 
@@ -518,8 +542,8 @@ impl PluginSearch {
         let Some(hit) = clicked.or(self.chosen.take()).and_then(|i| rows.get(i)) else { return };
         // The pick: its name in the box, so the tiles narrow to it, its tile
         // glows, and its window opens (with the keyboard's focus, not the box).
-        let meta = &entries[hit.index].meta;
-        self.query = meta.name.to_string();
+        let Entry { title, meta, .. } = &entries[hit.index];
+        self.query.clone_from(title);
         self.shut = true;
         self.highlight = None;
         self.picked = Some((meta.id, ctx.input(|i| i.time)));
@@ -535,14 +559,14 @@ impl PluginSearch {
 fn suggestion(ui: &Ui, t: &Theme, r: Rect, e: &Entry, hit: &Hit, words: &[String]) {
     let p = ui.painter_at(r);
     let mid = r.center().y;
-    p.text(pos2(r.left() + 18.0, mid), Align2::CENTER_CENTER, icon::PLUGIN, icon_font(15.0), t.interactive_normal);
+    p.text(pos2(r.left() + 18.0, mid), Align2::CENTER_CENTER, super::plugin_icons::of(e), icon_font(15.0), t.interactive_normal);
     let state = if e.on() { crate::i18n::tr("Enabled") } else { crate::i18n::tr("Disabled") };
     let state = p.layout_no_wrap(state.to_string(), FontId::proportional(12.0), t.text_muted);
     let state_x = r.right() - 10.0 - state.size().x;
     p.galley(pos2(state_x, mid - state.size().y / 2.0), state, t.text_muted);
 
     let x = r.left() + 36.0;
-    let name = marked(t, e.meta.name, words, true, crate::style::medium(15.0), t.header_primary, f32::INFINITY);
+    let name = marked(t, &e.title, words, true, crate::style::medium(15.0), t.header_primary, f32::INFINITY);
     let name = ui.fonts(|f| f.layout_job(name));
     let name_w = name.size().x.min(state_x - 12.0 - x);
     p.with_clip_rect(Rect::from_min_max(r.min, pos2(x + name_w, r.bottom()))).galley(pos2(x, mid - name.size().y / 2.0), name, t.header_primary);
@@ -550,9 +574,13 @@ fn suggestion(ui: &Ui, t: &Theme, r: Rect, e: &Entry, hit: &Hit, words: &[String
     let settings = e.settings.defs();
     let why = match hit.place {
         Place::Name => None,
-        Place::Author => Some(crate::i18n::trf("by {authors}", &[("authors", &e.meta.authors.join(" & "))])),
-        Place::Setting => hit.settings.first().and_then(|&i| settings.get(i)).map(|d| crate::i18n::trf("Setting: {name}", &[("name", &d.label)])),
-        Place::Description => Some(snippet(e.meta.description, words)),
+        // (Only who was looked for: a line with all of them may end before.)
+        Place::Author => {
+            let found = |a: &&&str| words.iter().any(|w| text_rank(a, w, 0, 0).is_some());
+            Some(crate::i18n::trf("by {authors}", &[("authors", &e.meta.authors.iter().filter(found).copied().collect::<Vec<_>>().join(" & "))]))
+        }
+        Place::Setting => hit.settings.first().and_then(|&i| settings.get(i)).map(|d| crate::i18n::trf("Setting: {name}", &[("name", &crate::i18n::tr(d.label))])),
+        Place::Description => Some(snippet(crate::i18n::tr(e.meta.description), words)),
     };
     let Some(why) = why else { return };
     let left = x + name_w + 12.0;
@@ -572,7 +600,7 @@ mod tests {
     use super::*;
 
     fn fields(name: &'static str) -> Fields<'static> {
-        Fields { name, vencord: None, authors: &["Vee"], description: "Shows the GIFs you favourited first.", settings: vec![("Emoji size", "How big emoji are sent.")] }
+        Fields { name, other_names: Vec::new(), authors: &["Vee"], description: "Shows the GIFs you favourited first.", settings: vec![("Emoji size", "How big emoji are sent.")] }
     }
 
     fn score(name: &'static str, query: &str) -> Option<u32> {
@@ -615,14 +643,16 @@ mod tests {
     fn one_letter_only_counts_where_a_word_starts() {
         // "e" is inside "Translate" but starts none of its words.
         assert!(score("Translate", "t").is_some());
-        let f = Fields { name: "Translate", vencord: None, authors: &[], description: "", settings: Vec::new() };
+        let f = Fields { name: "Translate", other_names: Vec::new(), authors: &[], description: "", settings: Vec::new() };
         assert!(rank(0, &f, &words("e")).is_none());
     }
 
     #[test]
-    fn the_vencord_name_is_a_name() {
-        let f = Fields { name: "Dock", vencord: Some("BetterDock"), authors: &[], description: "", settings: Vec::new() };
-        assert_eq!(rank(0, &f, &words("betterdock")).map(|h| (h.score, h.place)), Some((0, Place::Name)));
+    fn its_other_names_are_names() {
+        let f = Fields { name: "Server Details", other_names: vec!["ServerDetails", "ServerInfo"], authors: &[], description: "", settings: Vec::new() };
+        for name in ["server details", "serverdetails", "ServerInfo", "server info"] {
+            assert_eq!(rank(0, &f, &words(name)).map(|h| (h.score, h.place)), Some((0, Place::Name)), "{name}");
+        }
     }
 
     #[test]
@@ -638,6 +668,14 @@ mod tests {
     fn marks_handle_text_beyond_ascii() {
         assert_eq!(marks("Über Plugin", &words("über"), false), vec![0..5]);
         assert_eq!(marks("Größe ändern", &words("änd"), false), vec![8..12]);
+    }
+
+    #[test]
+    fn a_dotted_capital_i_folds_to_the_same_letter_as_a_plain_one() {
+        assert_eq!(score("İstanbul", "İst"), Some(1));
+        assert_eq!(score("İstanbul", "istanbul"), Some(0));
+        assert_eq!(score("İstanbul", "İs tanbul"), Some(0));
+        assert_eq!(marks("İstanbul", &words("İst"), false), vec![0..4]);
     }
 
     #[test]

@@ -44,7 +44,9 @@ mod audio;
 mod call_microphone;
 mod ogg_opus;
 mod ogg_writer;
+mod past_effects;
 mod capture;
+mod congestion;
 mod crypto;
 mod echo;
 mod health;
@@ -81,6 +83,7 @@ mod video_feedback;
 mod video_playout;
 mod video_receive;
 mod video_rgba;
+mod video_send;
 mod video_sps;
 mod voice_message;
 // Exercise the exact vendored HPKE SHAKE adapter (see vendor/hpke-rs/SEREIN-PATCH.md).
@@ -100,6 +103,10 @@ pub use audio::{call_input_level_db, call_microphone_problem, MicrophoneProblem}
 pub use mic_app::AppAudio;
 pub use ogg_opus::{OPUS_RATE, OggOpus};
 pub use regions::{RegionLatency, RegionServers, rank_regions};
+/// What started RustCord, so that a shared window of it never brings the call: noted at the
+/// start, and handed on to a RustCord that takes over from this one.
+#[cfg(target_os = "windows")]
+pub use screen::{note_what_started_this, runs_above, tell_successor};
 pub use voice_message::{Recorder as VoiceMessageRecorder, Recording as VoiceMessage, Source as VoiceMessageSource, Status as VoiceMessageStatus};
 pub(crate) use presentation::{PlaybackFrame, Presentation};
 pub use settings::{
@@ -113,6 +120,12 @@ pub use settings::{
 /// discord.com as their origin.
 pub fn set_user_agent(user_agent: String) {
     let _ = transport::USER_AGENT.set(user_agent);
+}
+
+/// The certificate authorities this PC trusts besides the public ones, for the
+/// voice sockets (set once at startup, like the user agent).
+pub fn trust(certificates: &'static [rustls::pki_types::CertificateDer<'static>]) {
+    let _ = transport::TRUSTED.set(certificates);
 }
 
 /// Microphone level (dBFS) above which audio is sent and you show as speaking.
@@ -361,14 +374,22 @@ impl VoiceHandle {
         self.shared.update(|controls| controls.deafened = deaf);
     }
 
-    /// Per-user playback volume, `0.0..=5.0` (1.0 is unchanged). Non-finite values are ignored.
-    pub fn set_user_volume(&self, user_id: u64, volume: f32) {
-        if user_id == 0 || !volume.is_finite() {
+    /// Per-user playback volume, `0.0..=5.0` (1.0 is unchanged); `None` follows
+    /// [`Self::set_default_volume`]. Non-finite values are ignored.
+    pub fn set_user_volume(&self, user_id: u64, volume: Option<f32>) {
+        if user_id == 0 || volume.is_some_and(|v| !v.is_finite()) {
             return;
         }
-        let percent = (volume.clamp(0.0, 5.0) * 100.0).round() as u16;
+        let percent = volume.map(|volume| volume_percent(volume, 5.0));
         self.shared
             .update(|controls| set_volume(&mut controls.user_volumes, user_id, percent));
+    }
+
+    /// The playback volume, `0.0..=2.0`, of everyone without one of their own.
+    pub fn set_default_volume(&self, volume: f32) {
+        if volume.is_finite() {
+            self.shared.update(|controls| controls.default_volume = volume_percent(volume, 2.0));
+        }
     }
 
     /// Outgoing voice bitrate in bit/s: the voice channel's `bitrate`, which Discord clients
@@ -549,15 +570,17 @@ fn forward(
     }
 }
 
-/// Store a playback percentage; 100% frees the slot. At most 64 users are tracked.
-fn set_volume(volumes: &mut [(u64, u16); 64], user: u64, percent: u16) {
+/// A playback volume as a percentage, at most `limit` times the original.
+fn volume_percent(volume: f32, limit: f32) -> u16 {
+    (volume.clamp(0.0, limit) * 100.0).round() as u16
+}
+
+/// Store a playback percentage; `None` gives the user's slot back (they play at the
+/// default). At most 64 users are tracked.
+fn set_volume(volumes: &mut [(u64, u16); 64], user: u64, percent: Option<u16>) {
     if let Some(slot) = volumes.iter_mut().find(|(id, _)| *id == user) {
-        *slot = if percent == 100 {
-            (0, 100)
-        } else {
-            (user, percent)
-        };
-    } else if percent != 100
+        *slot = percent.map_or((0, 100), |percent| (user, percent));
+    } else if let Some(percent) = percent
         && let Some(slot) = volumes.iter_mut().find(|(id, _)| *id == 0)
     {
         *slot = (user, percent);
@@ -750,6 +773,9 @@ pub struct StreamConfig {
     /// STREAM_CREATE `rtc_channel_id` (else `rtc_server_id`). Informational: Serein's tested
     /// mapping derives the DAVE group from `rtc_server_id`, so this is not sent anywhere.
     pub rtc_channel_id: u64,
+    /// For [`VoiceHandle::watch_stream`]: the person agreed to watch it without end-to-end
+    /// encryption. Otherwise a stream that has none is refused.
+    pub agreed_plain: bool,
 }
 impl fmt::Debug for StreamConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -760,12 +786,13 @@ impl fmt::Debug for StreamConfig {
             .field("endpoint", &self.endpoint)
             .field("rtc_server_id", &self.rtc_server_id)
             .field("rtc_channel_id", &self.rtc_channel_id)
+            .field("agreed_plain", &self.agreed_plain)
             .finish()
     }
 }
 
 /// A monitor or window that can be shared.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScreenSource {
     /// Opaque: `display:<handle>`, `window:<handle>`, `portal`, or on Linux `x11-desktop`.
     pub id: String,
@@ -775,9 +802,10 @@ pub struct ScreenSource {
     /// portal, macOS' own chooser), so the picker can't show it: see [`ScreenSource::pick`].
     pub system_picker: bool,
     /// The window is a game's (the application knows; [`screen_sources`] says no). Games
-    /// close their window and open another on the way in and out of fullscreen: the share
-    /// goes on in that one (Windows; see [`StreamHandle::followed`]). For anything else a new
-    /// window may be another document, and the share ends.
+    /// close their window and open another on the way in and out of fullscreen, and their
+    /// launcher hands over to the game itself: the share goes on in that one (Windows; see
+    /// [`StreamHandle::followed`]). For anything else a new window may be another document,
+    /// and the share ends.
     pub game: bool,
     /// What the desktop's picker approved, for as long as a clone of this source lives.
     picked: Option<screen::Pick>,
@@ -1168,6 +1196,19 @@ impl StreamHandle {
     pub fn stats(&self) -> StreamStats {
         self.inner.preview.stats.snapshot()
     }
+    /// Whether it has turned out that the stream can have no sound, once each time.
+    pub fn without_sound(&self) -> bool {
+        self.inner.preview.stats.sound.take_silent()
+    }
+    /// The shared program (its process ID) that can't be recorded, as long as nobody has said
+    /// whether the viewers are to hear everything this computer plays instead, except the call.
+    pub fn unheard_program(&self) -> Option<u32> {
+        self.inner.preview.stats.sound.question()
+    }
+    /// The answer to that for this program.
+    pub fn share_all_sound(&self, program: u32, everything: bool) {
+        self.inner.preview.stats.sound.answer(program, everything);
+    }
 }
 impl Drop for StreamHandle {
     fn drop(&mut self) {
@@ -1224,6 +1265,11 @@ impl WatchHandle {
     /// "OpenH264"), frames dropped and keyframes requested from the sender.
     pub fn stats(&self) -> StreamStats {
         self.inner.output.stats.snapshot()
+    }
+    /// How large the picture is on your screen, in pixels (width times height). The one who
+    /// streams needs no more bandwidth than that takes, as in Discord.
+    pub fn shown_at(&self, pixels: u32) {
+        self.inner.output.shown.store(pixels, Ordering::Relaxed);
     }
     /// Stream audio volume, `0.0..=5.0` (1.0 is unchanged). Non-finite values are ignored.
     pub fn set_volume(&self, volume: f32) {
@@ -1317,6 +1363,7 @@ impl VoiceHandle {
                     server: cfg.rtc_server_id,
                     session: Zeroizing::new(cfg.session_id),
                     token: Zeroizing::new(cfg.token),
+                    agreed_plain: false,
                 };
                 let emitter = events.clone();
                 timer::isolated("rustcord-stream", move || async move {
@@ -1354,7 +1401,7 @@ impl VoiceHandle {
     }
 
     /// Watch someone's Go Live: decode H.264 (Media Foundation with DXVA where available,
-    /// else its software decoder, else OpenH264) to RGBA (at most 2560 wide) and play the
+    /// else its software decoder, else OpenH264) or VP8 (what a browser on Linux sends) to RGBA (at most 2560 wide) and play the
     /// stream's audio through this call's speakers (while the call runs and is not
     /// deafened). `wake` is called (from any thread) on every new frame. Returns at once;
     /// failures arrive as `StreamEvent::Disconnected`.
@@ -1403,6 +1450,7 @@ impl VoiceHandle {
                     server: cfg.rtc_server_id,
                     session: Zeroizing::new(cfg.session_id),
                     token: Zeroizing::new(cfg.token),
+                    agreed_plain: cfg.agreed_plain,
                 };
                 let emitter = events.clone();
                 timer::isolated("rustcord-watch", move || async move {
@@ -1465,6 +1513,7 @@ mod tests {
             endpoint: endpoint.into(),
             rtc_server_id: 31,
             rtc_channel_id: 30,
+            agreed_plain: false,
         }
     }
     fn collector<E: Send + 'static>() -> (Arc<dyn Fn(E) + Send + Sync>, mpsc::Receiver<E>) {
@@ -1530,7 +1579,7 @@ mod tests {
             // Controls after the end are harmless no-ops; disconnect is idempotent.
             handle.set_self_mute(true);
             handle.set_self_deaf(true);
-            handle.set_user_volume(5, 0.5);
+            handle.set_user_volume(5, Some(0.5));
             handle.disconnect();
             handle.disconnect();
             drop(handle);
@@ -1624,24 +1673,30 @@ mod tests {
     #[test]
     fn user_volumes_are_clamped_and_slots_reused() {
         let mut volumes = [(0, 100); 64];
-        set_volume(&mut volumes, 7, 50);
+        set_volume(&mut volumes, 7, Some(50));
         assert_eq!(volumes[0], (7, 50));
-        set_volume(&mut volumes, 7, 200);
+        set_volume(&mut volumes, 7, Some(200));
         assert_eq!(volumes[0], (7, 200));
-        set_volume(&mut volumes, 7, 100);
+        set_volume(&mut volumes, 7, Some(100));
+        assert_eq!(volumes[0], (7, 100), "100 % by choice, whatever the default");
+        set_volume(&mut volumes, 7, None);
         assert_eq!(volumes[0], (0, 100));
         for user in 1..=70 {
-            set_volume(&mut volumes, user, 10);
+            set_volume(&mut volumes, user, Some(10));
         }
         assert_eq!(volumes.iter().filter(|(id, _)| *id != 0).count(), 64);
         // The handle converts 0.0..=5.0 to percentages, clamping out-of-range values.
         let (handle, receiver) = idle_handle();
-        handle.set_user_volume(9, 6.5);
-        handle.set_user_volume(10, -1.0);
-        handle.set_user_volume(11, 0.256);
-        handle.set_user_volume(12, f32::NAN);
+        handle.set_user_volume(9, Some(6.5));
+        handle.set_user_volume(10, Some(-1.0));
+        handle.set_user_volume(11, Some(0.256));
+        handle.set_user_volume(12, Some(f32::NAN));
+        assert_eq!(receiver.borrow().default_volume, 100);
+        handle.set_default_volume(0.4);
+        handle.set_default_volume(f32::NAN);
         handle.set_self_mute(true);
         let controls = *receiver.borrow();
+        assert_eq!(controls.default_volume, 40);
         assert!(controls.user_volumes.contains(&(9, 500)));
         assert!(controls.user_volumes.contains(&(10, 0)));
         assert!(controls.user_volumes.contains(&(11, 26)));

@@ -5,7 +5,7 @@
 //! from its "channel-context" menu; Favorites, Pin Channel to Top, Move to…,
 //! Duplicate Channel and Hide Names 2026-12-14).
 
-use super::guild_menu::{draw_menu, item, level_label, mute_until_label, sub_path_id, Row, MUTE_TIMES};
+use super::guild_menu::{draw_menu, item, level_label, mute_until_label, sub_path_id, Row, MUTE_FOR_GOOD, MUTE_TIMES};
 use crate::app::RustCord;
 use crate::store::GuildNotify;
 use crate::style::icon;
@@ -71,6 +71,8 @@ pub enum ChannelAct {
     HideThreads,
     /// Voice: join without playing your entrance sound.
     JoinQuiet,
+    /// Voice: where its calls run, by its place in the list (None: Automatic).
+    Region(Option<u8>),
     /// From the channel's title in the header: its topic to the clipboard.
     CopyTopic,
     Duplicate,
@@ -131,7 +133,9 @@ impl RustCord {
         self.ctx.data_mut(|d| {
             d.remove::<Vec<usize>>(sub_path_id());
             d.remove::<bool>(title_menu_id());
+            d.remove::<bool>(super::region::menu_id());
         });
+        self.regions_wanted(channel);
     }
 
     /// Right-click on the channel's name in the header: the same menu, with
@@ -173,6 +177,9 @@ impl RustCord {
     fn channel_menu_rows(&self, ch: Id) -> Option<Vec<Row<ChannelAct>>> {
         let c = self.store.channels.get(&ch)?;
         let guild = c.guild_id?;
+        if self.ctx.data(|d| d.get_temp::<bool>(super::region::menu_id())).is_some() {
+            return Some(self.region_rows(c));
+        }
         if channel_kind::is_thread(c.kind) {
             return Some(self.thread_menu_rows(c));
         }
@@ -278,6 +285,7 @@ impl RustCord {
             let kind = if voice { 2 } else { 0 };
             admin.push(item(None, crate::i18n::tr(if voice { "Create Voice Channel" } else { "Create Text Channel" }), ChannelAct::Create(kind)));
             admin.push(Row::Item { glyph: None, label: "Delete Channel".into(), sub: None, act: ChannelAct::Delete, danger: true, enabled: true });
+            admin.splice(1..1, self.region_row(c));
         } else if self.channel_has_integrations(c) {
             admin.push(item(None, "Edit Channel", ChannelAct::Edit));
         }
@@ -394,8 +402,8 @@ impl RustCord {
         join_groups([read, list, notify, move_to, admin, copy])
     }
 
-    /// "Mute Channel ▸" with Discord's lengths, or "Unmute Channel" with
-    /// when the mute ends.
+    /// "Mute Channel ▸" with Discord's lengths (clicked itself: until you
+    /// turn it back on), or "Unmute Channel" with when the mute ends.
     pub(super) fn mute_row(&self, ch: Id, mute: &str, unmute: &str) -> Row<ChannelAct> {
         if let Some(end) = self.store.thread_mutes.get(&ch).filter(|_| self.store.thread_muted(ch)) {
             let sub = end.as_ref().and_then(|end| mute_until_label(end));
@@ -405,7 +413,7 @@ impl RustCord {
             Row::Item { glyph: None, label: crate::i18n::tr(unmute).into(), sub, act: ChannelAct::Unmute, danger: false, enabled: true }
         } else {
             let times = MUTE_TIMES.iter().map(|(s, l)| item(None, crate::i18n::tr(l), ChannelAct::Mute(*s))).collect();
-            Row::Sub { glyph: None, label: crate::i18n::tr(mute).into(), sub: None, rows: times }
+            Row::SubAct { label: crate::i18n::tr(mute).into(), act: ChannelAct::Mute(MUTE_FOR_GOOD), rows: times }
         }
     }
 
@@ -488,7 +496,7 @@ impl RustCord {
             ChannelAct::Edit => self.open_channel_settings(ch),
             ChannelAct::Create(kind) => {
                 if let Some(guild) = guild {
-                    self.server_dialog = Some(crate::features::ServerDialog::CreateChannel { guild, parent, name: String::new(), kind, private: false, category: false, clone: None });
+                    self.open_create_channel(guild, parent, kind);
                 }
             }
             ChannelAct::Delete => self.server_dialog = Some(crate::features::ServerDialog::DeleteChannel { channel: ch, category }),
@@ -545,6 +553,7 @@ impl RustCord {
                     self.soundboard.quiet_join = None;
                 }
             }
+            ChannelAct::Region(n) => self.set_region(ch, n),
             ChannelAct::HideNames => {
                 if !self.voice_names_hidden.remove(&ch) {
                     self.voice_names_hidden.insert(ch);
@@ -552,12 +561,7 @@ impl RustCord {
                 self.nav_dirty.set(Some(std::time::Instant::now()));
             }
             ChannelAct::HideThreads => self.fold_threads(ch),
-            ChannelAct::Duplicate => {
-                if let Some(guild) = guild {
-                    let name = self.store.channels.get(&ch).map(crate::store::Store::channel_label).unwrap_or_default();
-                    self.server_dialog = Some(crate::features::ServerDialog::CreateChannel { guild, parent, name, kind, private: false, category: false, clone: Some(ch) });
-                }
-            }
+            ChannelAct::Duplicate => self.open_duplicate_channel(ch),
             ChannelAct::MoveTo(cat) => self.move_channel_to(ch, cat, false),
             ChannelAct::MovePlace(first) => self.move_channel_to(ch, parent, first),
         }

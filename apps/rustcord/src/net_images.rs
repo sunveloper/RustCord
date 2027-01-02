@@ -5,6 +5,7 @@
 //! Discord connection. This loader shares one pooled HTTP/2 client and runs at
 //! most a few downloads at a time; failures are retried after a short pause.
 
+use discord::pictures::{Answer, Pictures, Refused};
 use eframe::egui::{
     self,
     load::{
@@ -18,6 +19,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_CONCURRENT: usize = 12;
+/// What pictures' servers other than Discord's are told is asking.
+const NAME: &str = concat!("RustCord/", env!("CARGO_PKG_VERSION"));
 const RETRY_AFTER: Duration = Duration::from_secs(30);
 /// Downloaded (still compressed) image files kept in memory.
 const BYTES_BUDGET: usize = 48 * 1024 * 1024;
@@ -59,19 +62,15 @@ const NEXT_ADDRESS: Duration = Duration::from_secs(10);
 
 /// Asks for a picture: at the address that answered last time, `known`, then
 /// at the others. (That there is no such picture is an answer too.)
-async fn ask(client: &reqwest::Client, all: &[String], known: &AtomicUsize) -> reqwest::Result<reqwest::Response> {
+async fn ask(pictures: &Pictures, all: &[String], known: &AtomicUsize) -> Result<Answer, Refused> {
     let first = known.load(Ordering::Relaxed);
     let mut left = all.len();
     loop {
         left -= 1;
         let at = (first + all.len() - 1 - left) % all.len();
-        let mut request = client.get(&all[at]);
-        if left > 0 {
-            request = request.timeout(NEXT_ADDRESS);
-        }
-        let answer = request.send().await.and_then(reqwest::Response::error_for_status);
+        let answer = pictures.get(&all[at], (left > 0).then_some(NEXT_ADDRESS)).await;
         match &answer {
-            Err(e) if left > 0 && e.status() != Some(reqwest::StatusCode::NOT_FOUND) => continue,
+            Err(e) if left > 0 && e.status != Some(404) => continue,
             Ok(_) if at != first => known.store(at, Ordering::Relaxed),
             _ => {}
         }
@@ -80,14 +79,14 @@ async fn ask(client: &reqwest::Client, all: &[String], known: &AtomicUsize) -> r
 }
 
 /// [`ask`] for the picture at `url`, wherever else it may be.
-async fn ask_for(client: &reqwest::Client, url: &str) -> reqwest::Result<reqwest::Response> {
+async fn ask_for(pictures: &Pictures, url: &str) -> Result<Answer, Refused> {
     static ANSWERS: AtomicUsize = AtomicUsize::new(0);
     let all = addresses(url);
     if all.len() == 1 {
-        return ask(client, &all, &AtomicUsize::new(0)).await;
+        return ask(pictures, &all, &AtomicUsize::new(0)).await;
     }
     let before = ANSWERS.load(Ordering::Relaxed);
-    let answer = ask(client, &all, &ANSWERS).await;
+    let answer = ask(pictures, &all, &ANSWERS).await;
     let now = ANSWERS.load(Ordering::Relaxed);
     if now != before {
         log::info!("images: emoji come from {} now, the address before didn't answer", all[now].split('/').nth(2).unwrap_or_default());
@@ -118,12 +117,23 @@ enum Entry {
 /// RustCord's own URI tweaks live in the fragment (`#.gif`, `#still`, `#fit=`): the server
 /// never sees it, so cache and fetch by the URL without it.
 fn without_fragment(uri: &str) -> &str {
+    // The still of a GIF has an extra '?' so egui won't play it itself.
+    // The player takes it back off. Use the same address here, or the two
+    // downloads can run side by side, each keeping the whole file in RAM.
+    if let Some(key) = uri.strip_suffix("#still") {
+        return crate::video::clip_source(key);
+    }
     uri.split('#').next().unwrap_or(uri)
 }
 
-/// A downloaded SVG, drawn by [`crate::svg`] at the size it's shown at.
+/// Where Discord keeps its own art. What people upload is never there.
+const ART: [&str; 3] = ["https://discord.com/assets/", "https://cdn.discordapp.com/assets/", "https://cdn.discordapp.com/quests/"];
+
+/// A downloaded SVG, drawn by [`crate::svg`] at the size it's shown at: one of
+/// Discord's own. How much work an SVG takes is up to whoever made it, so
+/// nobody else's is drawn (Discord web shows them as files, too).
 fn is_svg(uri: &str) -> bool {
-    without_fragment(uri).split('?').next().unwrap_or(uri).ends_with(".svg")
+    ART.iter().any(|place| uri.starts_with(place)) && without_fragment(uri).split('?').next().unwrap_or(uri).ends_with(".svg")
 }
 
 /// `#fit=<w>x<h>`: a picture drawn at most that big (in pixels), however big
@@ -133,6 +143,14 @@ fn fit_of(uri: &str) -> Option<(u32, u32)> {
     let (_, tweak) = uri.rsplit_once("#fit=")?;
     let (w, h) = tweak.split_once('x')?;
     Some((w.parse().ok().filter(|w| *w > 0)?, h.parse().ok().filter(|h| *h > 0)?))
+}
+
+/// The size Discord was asked to shrink the picture to, if it came much bigger:
+/// it's the whole one then (see `discord::pictures`).
+fn asked_for(uri: &str, picture: &image::DynamicImage) -> Option<(u32, u32)> {
+    let (_, query) = without_fragment(uri).split_once('?')?;
+    let side = |name: &str| query.split('&').find_map(|p| p.strip_prefix(name)?.parse::<u32>().ok()).filter(|n| *n > 0);
+    Some((side("width=")?, side("height=")?)).filter(|(w, h)| picture.width() / 3 > w / 2 && picture.height() / 3 > h / 2)
 }
 
 /// `picture` shrunk (never grown) until it just covers `w` × `h`.
@@ -278,6 +296,31 @@ pub fn decode_limited(bytes: &[u8]) -> image::ImageResult<image::DynamicImage> {
     reader.decode()
 }
 
+/// [`decode_limited`], the right way up: a phone's photos say which way that
+/// is, in a note that's gone once they're saved anew.
+pub fn decode_upright(bytes: &[u8]) -> image::ImageResult<image::DynamicImage> {
+    use image::ImageDecoder;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    reader.limits(picture_limits());
+    let mut decoder = reader.into_decoder()?;
+    let way = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut picture = image::DynamicImage::from_decoder(decoder)?;
+    picture.apply_orientation(way);
+    Ok(picture)
+}
+
+/// `picture`, no wider or higher than `most`. A big photo is shrunk fast to
+/// twice that first, then with Lanczos3. (Lanczos3 over a whole 50-megapixel
+/// photo took seconds, with the window stopped meanwhile; this looks the same.)
+pub fn shrink(picture: image::DynamicImage, most: u32) -> image::DynamicImage {
+    let longest = picture.width().max(picture.height());
+    if longest <= most {
+        return picture;
+    }
+    let picture = if longest > most * 2 { picture.thumbnail(most * 2, most * 2) } else { picture };
+    picture.resize(most, most, image::imageops::FilterType::Lanczos3)
+}
+
 /// `decode`'s result, or `Err` if it panicked: a decoder thread lives on
 /// after a file that trips a bug in a decoder, instead of leaving every
 /// picture after it loading forever.
@@ -316,7 +359,7 @@ impl FastImages {
                         return crate::svg::rasterize(&bytes, hint);
                     }
                     let picture = decode_limited(&bytes).map_err(|e| e.to_string())?;
-                    let rgba = match fit_of(&uri) {
+                    let rgba = match fit_of(&uri).or_else(|| asked_for(&uri, &picture)) {
                         Some(box_size) => shrink_to_cover(picture, box_size),
                         None => picture,
                     }
@@ -514,8 +557,15 @@ impl LruTextures {
         let mut gone_clips = HashSet::new();
         let still_used: HashSet<String> = {
             let mut cache = self.cache.lock().expect("textures");
+            // When the window loses focus a playing GIF shows its still.
+            // Keep that texture with the clip. Expiring it after 45 seconds
+            // meant downloading the whole GIF again on a change of focus.
+            let playing: HashSet<_> = cache.iter()
+                .filter(|((uri, _), tex)| tex.frame.is_some() && !drop(uri, tex))
+                .map(|((uri, _), _)| crate::video::clip_source(uri).to_owned())
+                .collect();
             cache.retain(|(uri, _), tex| {
-                let keep = !drop(uri, tex);
+                let keep = !drop(uri, tex) || (uri.ends_with("#still") && playing.contains(without_fragment(uri)));
                 if !keep {
                     gone += 1;
                     if tex.frame.is_some() {
@@ -537,18 +587,44 @@ impl LruTextures {
     }
 }
 
+/// What a nearby copy of this clip can show without changing its texture.
+pub fn shown_frame(clip: &str) -> Option<usize> {
+    let cache = TEXTURES.get()?.cache.lock().ok()?;
+    cache.iter().find_map(|((uri, _), tex)| if uri == clip { tex.frame } else { None })
+}
+
+/// The picture at `uri` in another size, if one is loaded already: the
+/// biggest. It stands in while the size that is wanted is on its way.
+pub fn other_size(uri: &str) -> Option<SizedTexture> {
+    let mut cache = TEXTURES.get()?.cache.lock().expect("textures");
+    // (A clip has frames, and a stand-in of its own.)
+    let others = cache.iter_mut().filter(|((other, _), tex)| tex.frame.is_none() && same_picture(uri, other));
+    let (_, tex) = others.max_by_key(|(_, tex)| tex.handle.size())?;
+    (tex.used, tex.seen) = (Instant::now(), Instant::now());
+    Some(SizedTexture::from_handle(&tex.handle))
+}
+
+/// Whether two addresses are the same file's: Discord's servers make copies of
+/// one in the size and format that the address asks for.
+fn same_picture(a: &str, b: &str) -> bool {
+    fn parts(uri: &str) -> (&str, impl Iterator<Item = &str>) {
+        let (file, asked) = uri.split_once('?').unwrap_or((uri, ""));
+        (file, asked.split('&').filter(|p| !matches!(p.split('=').next(), Some("" | "width" | "height" | "size" | "format" | "quality"))))
+    }
+    let ((file_a, rest_a), (file_b, rest_b)) = (parts(a), parts(b));
+    file_a == file_b && rest_a.eq(rest_b)
+}
+
 /// A playing clip has moved on to frame `idx` (see `video::show_pictures`):
 /// writes it into the textures that show the clip.
 pub fn show_picture(clip: &str, idx: usize, image: impl FnOnce() -> Arc<egui::ColorImage>) {
     let Some(textures) = TEXTURES.get() else { return };
     let mut cache = textures.cache.lock().expect("textures");
-    let mut behind: Vec<_> = cache.iter_mut().filter(|((uri, _), tex)| uri == clip && tex.frame.is_some_and(|f| f != idx)).collect();
-    if behind.is_empty() {
-        return;
-    }
-    let image = image();
-    for ((_, options), tex) in &mut behind {
-        tex.put(image.clone(), *options);
+    // Usually just one texture. Share the pixels if it has several, and
+    // don't decode anything if they're already showing this frame.
+    let image = std::cell::LazyCell::new(image);
+    for ((_, options), tex) in cache.iter_mut().filter(|((uri, _), tex)| uri == clip && tex.frame.is_some_and(|f| f != idx)) {
+        tex.put(Arc::clone(&image), *options);
         tex.frame = Some(idx);
         (tex.used, tex.seen) = (Instant::now(), Instant::now());
     }
@@ -677,7 +753,7 @@ impl TextureLoader for LruTextures {
 }
 
 pub struct NetImages {
-    client: reqwest::Client,
+    pictures: Pictures,
     runtime: tokio::runtime::Runtime,
     permits: Arc<tokio::sync::Semaphore>,
     cache: Arc<Mutex<HashMap<String, Entry>>>,
@@ -716,7 +792,7 @@ const MAX_DOWNLOAD: usize = 64 * 1024 * 1024;
 
 /// Why a picture didn't arrive.
 enum Fetch {
-    Net(reqwest::Error),
+    Net(Refused),
     TooBig,
 }
 
@@ -731,9 +807,9 @@ fn zeroed_shared(n: usize) -> Arc<[u8]> {
 /// memory twice for a moment (gathered, then copied to be shared) as GIFs
 /// scroll into view. Read in pieces, so a file bigger than it said stops at
 /// the cap.
-async fn read_body(resp: &mut reqwest::Response) -> Result<Arc<[u8]>, Fetch> {
+async fn read_body(resp: &mut Answer) -> Result<Arc<[u8]>, Fetch> {
     let mut body = Vec::new();
-    if let Some(n) = resp.content_length().map(|n| n as usize) {
+    if let Some(n) = resp.length.map(|n| n as usize) {
         let mut buf = zeroed_shared(n);
         let mut filled = 0;
         loop {
@@ -844,7 +920,7 @@ pub fn fetch_uncached(url: &str, deadline: Instant, cancelled: &dyn Fn() -> bool
 
 /// The image loader's client and runtime, and its disk cache folder.
 struct Fetcher {
-    client: reqwest::Client,
+    pictures: Pictures,
     runtime: tokio::runtime::Handle,
     disk: Option<Arc<std::path::Path>>,
 }
@@ -862,8 +938,8 @@ impl Fetcher {
         }
         let sent = Instant::now();
         let download = async {
-            let mut resp = ask_for(&self.client, url).await.map_err(Fetch::Net)?;
-            if resp.content_length().is_some_and(|n| n > MAX_DOWNLOAD as u64) {
+            let mut resp = ask_for(&self.pictures, url).await.map_err(Fetch::Net)?;
+            if resp.length.is_some_and(|n| n > MAX_DOWNLOAD as u64) {
                 return Err(Fetch::TooBig);
             }
             read_body(&mut resp).await
@@ -892,8 +968,8 @@ impl Fetcher {
                 None
             }
             Some(Err(Fetch::Net(e))) => {
-                let why = if e.status().is_some() { None } else { Some("couldn't connect".to_string()) };
-                discord::reqlog::record_media("GET", url, sent, e.status().map(|s| s.as_u16()), 0, why);
+                let why = if e.status.is_some() { None } else { Some("couldn't connect".to_string()) };
+                discord::reqlog::record_media("GET", url, sent, e.status, 0, why);
                 None
             }
             None => {
@@ -903,18 +979,6 @@ impl Fetcher {
             }
         }
     }
-}
-
-/// The client pictures are downloaded with.
-fn image_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .user_agent(concat!("RustCord/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(30))
-        .pool_max_idle_per_host(MAX_CONCURRENT)
-        // Only https addresses are fetched; a redirect can't lead to http.
-        .redirect(discord::http::https_only_redirects())
-        .build()
-        .expect("image client")
 }
 
 /// Drop downloaded files nobody has asked for lately. The cache used to be
@@ -930,10 +994,27 @@ pub fn drop_stale_files() {
     }
 }
 
-/// An address as it may be logged: without its query string or fragment
-/// (attachment links are signed, and the signature is in the query).
-pub fn log_url(url: &str) -> &str {
-    url.split(['?', '#']).next().unwrap_or(url)
+/// An address as it may be logged: the server, what kind of thing it is there
+/// (on Discord's own) and what kind of file. The log is sent to others: who
+/// posted which file where, a link's signature and the address of a picture
+/// that Discord only passes on are nobody's business.
+pub fn log_url(url: &str) -> String {
+    let plain = url.split(['?', '#']).next().unwrap_or(url);
+    let Some((server, path)) = plain.split_once("://").map(|(_, rest)| rest.split_once('/').unwrap_or((rest, ""))) else { return "…".into() };
+    let short = |s: &&str| (1..=5).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric());
+    let ending = path.rsplit('/').next().and_then(|name| name.rsplit_once('.')).map(|(_, ending)| ending).filter(short);
+    let kind = path.split_once('/').map(|(kind, _)| kind).filter(|_| discord::pictures::is_discords(url));
+    let mut place = format!("{}/", server.rsplit('@').next().unwrap_or(server));
+    if let Some(kind) = kind {
+        place += kind;
+        place.push('/');
+    }
+    place.push('…');
+    if let Some(ending) = ending {
+        place.push('.');
+        place += ending;
+    }
+    place
 }
 
 /// Forget every picture kept on disk (logging out: they belong to the account
@@ -1010,7 +1091,7 @@ impl NetImages {
             .enable_all()
             .build()
             .expect("image runtime");
-        let client = image_client();
+        let pictures = Pictures::new(NAME, MAX_CONCURRENT);
         let root = crate::paths::cache_dir();
         let disk = root.as_ref().map(|r| r.join(DISK_DIR)).filter(|d| std::fs::create_dir_all(d).is_ok());
         if let Some(d) = disk.clone() {
@@ -1027,9 +1108,9 @@ impl NetImages {
         let cache: Arc<Mutex<HashMap<String, Entry>>> = Default::default();
         let _ = FILES.set(cache.clone());
         let disk: Option<Arc<std::path::Path>> = disk.map(Arc::from);
-        let _ = FETCHER.set(Fetcher { client: client.clone(), runtime: runtime.handle().clone(), disk: disk.clone() });
+        let _ = FETCHER.set(Fetcher { pictures: pictures.clone(), runtime: runtime.handle().clone(), disk: disk.clone() });
         ctx.add_bytes_loader(Arc::new(Self {
-            client,
+            pictures,
             runtime,
             permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT)),
             cache,
@@ -1066,8 +1147,8 @@ impl BytesLoader for NetImages {
         cache.insert(uri.to_string(), Entry::Pending);
         drop(cache);
 
-        let (client, permits, cache, ctx, url) =
-            (self.client.clone(), self.permits.clone(), self.cache.clone(), ctx.clone(), uri.to_string());
+        let (pictures, permits, cache, ctx, url) =
+            (self.pictures.clone(), self.permits.clone(), self.cache.clone(), ctx.clone(), uri.to_string());
         let disk = self.disk.clone();
         self.runtime.spawn(async move {
             // On disk from an earlier run? Then no download at all.
@@ -1100,13 +1181,9 @@ impl BytesLoader for NetImages {
             }
             let sent = std::time::Instant::now();
             let result = async {
-                let mut resp = ask_for(&client, &url).await.map_err(Fetch::Net)?;
-                let mime = resp
-                    .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .map(String::from);
-                if resp.content_length().is_some_and(|n| n > MAX_DOWNLOAD as u64) {
+                let mut resp = ask_for(&pictures, &url).await.map_err(Fetch::Net)?;
+                let mime = resp.kind.take();
+                if resp.length.is_some_and(|n| n > MAX_DOWNLOAD as u64) {
                     return Err(Fetch::TooBig);
                 }
                 Ok((read_body(&mut resp).await?, mime))
@@ -1117,8 +1194,8 @@ impl BytesLoader for NetImages {
                 Err(Fetch::TooBig) => discord::reqlog::record_media("GET", &url, sent, Some(200), 0, Some("too big; not loaded".into())),
                 // (Not the error's text: it carries the signed link.)
                 Err(Fetch::Net(e)) => {
-                    let why = if e.status().is_some() { None } else if e.is_timeout() { Some("timed out") } else { Some("couldn't connect") };
-                    discord::reqlog::record_media("GET", &url, sent, e.status().map(|s| s.as_u16()), 0, why.map(String::from));
+                    let why = if e.status.is_some() { None } else if e.timed_out { Some("timed out") } else { Some("couldn't connect") };
+                    discord::reqlog::record_media("GET", &url, sent, e.status, 0, why.map(String::from));
                 }
             }
             let entry = match result {
@@ -1143,10 +1220,11 @@ impl BytesLoader for NetImages {
                     Entry::Failed("the file is too big to show".into(), Instant::now())
                 }
                 Err(Fetch::Net(e)) => {
-                    // (Without the query string: attachment links are signed.)
-                    let e = e.without_url();
-                    log::debug!("image failed: {}: {e}", log_url(&url));
-                    if e.status() == Some(reqwest::StatusCode::NOT_FOUND) {
+                    // (A chat can hold a hundred: the first ones say it.)
+                    static SAID: AtomicUsize = AtomicUsize::new(0);
+                    let level = if e.status != Some(404) && SAID.fetch_add(1, Ordering::Relaxed) < 30 { log::Level::Info } else { log::Level::Debug };
+                    log::log!(level, "image failed: {}: {e}", log_url(&url));
+                    if e.status == Some(404) {
                         crate::emoji::mark_missing(&url);
                     }
                     Entry::Failed(e.to_string(), Instant::now())
@@ -1221,9 +1299,95 @@ mod decode_order_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{addresses, ask, fit_of, shrink_to_cover};
+    use super::{addresses, ask, asked_for, fit_of, is_svg, log_url, same_picture, shrink_to_cover};
     use std::io::{Read, Write};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn the_still_and_the_clip_share_one_download() {
+        for url in ["https://example.org/a.gif", "https://example.org/a.gif?size=64", "https://example.org/a.webp?animated=true", "https://example.org/img?name=a.gif"] {
+            let key = crate::video::clip_key(url);
+            let still = format!("{key}#still");
+            assert_eq!(super::without_fragment(&still), url);
+            assert_eq!(super::without_fragment(&still), crate::video::clip_source(&key));
+        }
+        assert_eq!(super::without_fragment("https://example.org/a.gif?#fit=100x100"), "https://example.org/a.gif?");
+    }
+
+    #[test]
+    fn a_playing_gif_keeps_its_still_until_it_leaves() {
+        use super::{egui, Instant, LruTextures, Texture};
+        let ctx = egui::Context::default();
+        let cache = LruTextures { cache: Default::default(), last_sweep: std::sync::Mutex::new(Instant::now()) };
+        let still = "https://example.org/a.gif?#still";
+        for (uri, frame) in [(still, None), ("https://example.org/a.gif?#@shown=480x270", Some(1)), ("https://example.org/b.gif?#still", None)] {
+            let handle = ctx.load_texture(uri, egui::ColorImage::new([1, 1], egui::Color32::WHITE), Default::default());
+            let tex = Texture { handle, used: Instant::now(), seen: Instant::now(), frame };
+            cache.cache.lock().unwrap().insert((uri.into(), Default::default()), tex);
+        }
+        assert_eq!(cache.evict(&ctx, |_, tex| tex.frame.is_none(), true), 1);
+        assert!(cache.cache.lock().unwrap().contains_key(&(still.into(), Default::default())));
+        assert_eq!(cache.evict(&ctx, |_, _| true, true), 2);
+    }
+
+    #[test]
+    fn a_picture_that_came_whole_is_shrunk_as_discord_would_have() {
+        let url = "https://media.discordapp.net/attachments/1/2/a.png?ex=1&is=2&hm=3&width=400&height=300";
+        let came = |w, h| asked_for(url, &image::DynamicImage::new_rgba8(w, h));
+        assert_eq!(came(4000, 3000), Some((400, 300)));
+        // (As asked for, and a pixel off.)
+        assert_eq!(came(400, 300), None);
+        assert_eq!(came(401, 301), None);
+        assert_eq!(asked_for("https://cdn.discordapp.com/attachments/1/2/a.png?ex=1", &image::DynamicImage::new_rgba8(4000, 3000)), None);
+    }
+
+    #[test]
+    fn only_discords_own_art_is_drawn_as_an_svg() {
+        for art in ["https://discord.com/assets/ea08bfae3e0ab96d.svg", "https://cdn.discordapp.com/assets/content/bc32.svg?size=64#fit=10x10", "https://cdn.discordapp.com/quests/1/logo.svg"] {
+            assert!(is_svg(art), "{art}");
+        }
+        for other in [
+            "https://cdn.discordapp.com/attachments/1/2/assets/a.svg",
+            "https://media.discordapp.net/attachments/1/2/a.svg?width=10&height=10",
+            "https://images-ext-1.discordapp.net/external/a/https/discord.com/assets/a.svg",
+            "https://discord.com.example/assets/a.svg",
+            "https://example.com/?https://discord.com/assets/a.svg",
+            "https://discord.com/assets/a.png",
+        ] {
+            assert!(!is_svg(other), "{other}");
+        }
+    }
+
+    /// The chat's small copy stands in for the big one, and no other picture does.
+    #[test]
+    fn a_picture_is_known_in_every_size() {
+        let big = "https://media.discordapp.net/attachments/1/2/a.png?ex=1&is=2&hm=3&format=webp&width=1600&height=1000";
+        assert!(same_picture(big, "https://media.discordapp.net/attachments/1/2/a.png?ex=1&is=2&hm=3&width=400&height=250"));
+        assert!(same_picture("https://cdn.discordapp.com/avatars/1/a.webp?size=1024", "https://cdn.discordapp.com/avatars/1/a.webp?size=80"));
+        for other in [
+            "https://media.discordapp.net/attachments/1/3/a.png?ex=1&is=2&hm=3&width=400&height=250",
+            "https://media.discordapp.net/attachments/1/2/a.png?ex=1&is=2&hm=4&width=400&height=250",
+            "https://media.discordapp.net/attachments/1/2/a.png?ex=1&is=2&hm=3#still",
+            "https://media.discordapp.net/attachments/1/2/a.png",
+        ] {
+            assert!(!same_picture(big, other), "{other}");
+        }
+    }
+
+    #[test]
+    fn the_log_says_what_kind_of_picture_it_was_and_no_more() {
+        for (url, logged) in [
+            ("https://media.discordapp.net/attachments/123/456/my%20cat.png?ex=1&is=2&hm=3&width=4", "media.discordapp.net/attachments/….png"),
+            ("https://images-ext-1.discordapp.net/external/aB_c/https/example.com/me/secret.jpg?width=4", "images-ext-1.discordapp.net/external/….jpg"),
+            ("https://cdn.discordapp.com/soundboard-sounds/1581234567890123456", "cdn.discordapp.com/soundboard-sounds/…"),
+            ("https://name:password@example.com/me/secret.thing.jpeg#still", "example.com/….jpeg"),
+            ("https://example.com/a.very-long-name", "example.com/…"),
+            ("https://example.com", "example.com/…"),
+            ("C:\\Users\\name\\cat.png", "…"),
+        ] {
+            assert_eq!(log_url(url), logged);
+        }
+    }
 
     #[test]
     fn a_fitted_picture_shrinks_to_cover_its_box() {
@@ -1249,7 +1413,7 @@ mod tests {
     /// A fetcher like the loader's, with its own runtime and no disk cache.
     fn fetcher() -> (tokio::runtime::Runtime, super::Fetcher) {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
-        let fetcher = super::Fetcher { client: super::image_client(), runtime: runtime.handle().clone(), disk: None };
+        let fetcher = super::Fetcher { pictures: super::Pictures::new(super::NAME, 1), runtime: runtime.handle().clone(), disk: None };
         (runtime, fetcher)
     }
 
@@ -1281,7 +1445,7 @@ mod tests {
     fn a_picture_is_asked_for_where_it_can_be_had() {
         let (runtime, fetcher) = fetcher();
         let known = AtomicUsize::new(0);
-        let get = |all: &[String]| runtime.block_on(ask(&fetcher.client, all, &known)).map(|r| r.status().as_u16()).map_err(|e| e.status().map(|s| s.as_u16()));
+        let get = |all: &[String]| runtime.block_on(ask(&fetcher.pictures, all, &known)).map(|_| 200).map_err(|e| e.status);
         // (Nothing listens on port 9.)
         let nobody = "http://127.0.0.1:9/x.png".to_string();
         let all = [nobody.clone(), server("451 Unavailable For Legal Reasons"), server("200 OK")];

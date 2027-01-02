@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use eframe::egui::style::ScrollStyle;
-use eframe::egui::{Context, Event, Frame, InnerResponse, RawInput, ScrollArea, TouchPhase, Ui};
+use eframe::egui::{Align, Context, Event, Frame, InnerResponse, Layout, RawInput, ScrollArea, TouchPhase, Ui, UiBuilder};
 
 /// The last pointer input came from a touch screen.
 static TOUCH: AtomicBool = AtomicBool::new(false);
@@ -104,6 +104,20 @@ pub fn both() -> ScrollArea {
     ScrollArea::both().drag_to_scroll(touch())
 }
 
+/// `area` in a window with a `margin` right of it: as in Discord's windows,
+/// the margin scrolls too, and the bar stands in it, not over the content.
+pub fn in_margin<R>(ui: &mut Ui, margin: f32, area: ScrollArea, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let room = ui.available_rect_before_wrap();
+    let wide = room.with_max_x(room.right() + margin);
+    let mut list = ui.new_child(UiBuilder::new().max_rect(wide).layout(Layout::top_down(Align::Min)));
+    let out = area.auto_shrink([false, true]).show(&mut list, |ui| {
+        ui.set_max_width(room.width());
+        add(ui)
+    });
+    ui.advance_cursor_after_rect(out.inner_rect.with_max_x(room.right()));
+    out.inner
+}
+
 /// A menu's rows in its `frame`: in a window too short for them all they
 /// scroll, as in Discord's menus, so that none is out of reach. A menu that
 /// opens again starts at its top.
@@ -126,13 +140,33 @@ pub fn menu<R>(ui: &mut Ui, frame: Frame, rows: impl FnOnce(&mut Ui) -> R) -> In
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eframe::egui::{pos2, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+    use eframe::egui::{pos2, vec2, Area, CentralPanel, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, TouchDeviceId, TouchId, TouchPhase};
 
     /// One frame's input; what is left of it for egui.
     fn frame(events: Vec<Event>) -> Vec<Event> {
         let mut raw = RawInput { events, ..Default::default() };
         note_input(&Context::default(), &mut raw);
         raw.events
+    }
+
+    #[test]
+    fn a_bar_in_the_margin_takes_no_room() {
+        let ctx = Context::default();
+        let mut seen = None;
+        for _ in 0..2 {
+            let _ = ctx.run(RawInput::default(), |ctx| {
+                Area::new("window".into()).show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.set_width(300.0);
+                    let width = in_margin(ui, 24.0, vertical().max_height(100.0), |ui| {
+                        ui.allocate_space(vec2(10.0, 400.0));
+                        ui.available_width()
+                    });
+                    seen = Some((width, ui.min_rect().size()));
+                });
+            });
+        }
+        assert_eq!(seen, Some((300.0, vec2(300.0, 100.0))));
     }
 
     #[test]
@@ -156,5 +190,37 @@ mod tests {
         // Moving the mouse switches back (no press: nothing waits).
         assert_eq!(frame(vec![Event::PointerMoved(pos2(20.0, 20.0))]).len(), 1);
         assert!(!touch());
+    }
+
+    /// What Settings' pages do: parts that start on whole screen pixels. At
+    /// its end such a page stands still, however far the wheel turns on.
+    #[test]
+    fn a_page_stands_still_at_its_end() {
+        for zoom in [1.0, 1.1, 1.25, 1.33, 1.5] {
+            let ctx = Context::default();
+            ctx.set_zoom_factor(zoom);
+            let mut seen = Vec::new();
+            for frame in 0..160 {
+                let wheel = Event::MouseWheel { unit: MouseWheelUnit::Line, delta: vec2(0.0, -3.0), modifiers: Modifiers::NONE };
+                let events = if frame % 4 == 0 { vec![Event::PointerMoved(pos2(60.0, 60.0)), wheel] } else { vec![] };
+                let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 303.0))), time: Some(f64::from(frame) / 60.0), events, ..Default::default() };
+                let _ = ctx.run(raw, |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        let page = vertical().auto_shrink(false).show(ui, |ui| {
+                            for _ in 0..30 {
+                                let top = ui.cursor().top();
+                                ui.add_space((top * ctx.pixels_per_point()).ceil() / ctx.pixels_per_point() - top);
+                                ui.allocate_space(vec2(100.0, 20.3));
+                            }
+                            ui.min_rect().top()
+                        });
+                        seen.push((page.inner, page.state.offset.y, page.content_size.y));
+                    });
+                });
+            }
+            let (end, last) = (seen[100..].to_vec(), seen[159]);
+            assert!(last.1 > 100.0, "it scrolled: {last:?}");
+            assert!(end.iter().all(|s| (s.0 - last.0).abs() < 0.01 && (s.2 - last.2).abs() < 0.01), "at {zoom}: {end:?}");
+        }
     }
 }

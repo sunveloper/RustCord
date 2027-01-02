@@ -152,9 +152,11 @@ fn fork_notes_accesskit_fix_names_live_symbol_and_test() {
 fn conflicted_sources_have_no_conflict_markers() {
     for (name, src) in [
         ("app.rs", APP),
+        ("features.rs", FEATURES),
         ("tray.rs", TRAY),
         ("ui/chat.rs", CHAT),
         ("ui/embeds.rs", EMBEDS),
+        ("ui/interactions.rs", INTERACTIONS),
         ("ui/sidebar.rs", SIDEBAR),
         ("crates/vendor/egui-winit/src/lib.rs", EGUI_WINIT),
     ] {
@@ -168,66 +170,62 @@ fn conflicted_sources_have_no_conflict_markers() {
 }
 
 #[test]
-fn multi_select_menu_is_keyed_by_draw_site_and_keeps_fork_state() {
+fn select_menu_uses_upstream_multi_select_and_keeps_fork_wide_cards() {
     let src = lf(EMBEDS);
-    let menu = block(&src, "fn select_menu(&self", "/// An open user, role, mentionable or channel menu");
+    let menu = block(&src, "fn select_menu(&self", "/// What a menu has picked to begin with");
     assert!(
         menu.contains("let menu = ui.id().with((\"select_menu\", m.id.0, &custom_id));"),
-        "menu id is the draw site's (upstream 0.4.63 key)"
+        "menu id is the draw site's"
     );
-    assert!(menu.contains("let open = !off && self.open_select == Some(menu);"), "open check uses the draw-site menu id");
-    assert!(!menu.contains("open_select.as_ref().is_some_and(|(msg, id)|"), "old (msg, custom_id) open check stays out");
-    assert!(menu.contains("let area = egui::Area::new(menu.with(\"list\"))"), "the list Area is keyed by the same menu id");
-    assert_eq!(menu.matches("actions.push(UiAction::ToggleSelect(menu));").count(), 2, "box click and outside/Esc toggle the same menu id");
+    assert!(menu.contains("let open = self.open_select == Some(menu);"), "open check uses the draw-site menu id");
     assert!(
-        menu.contains("let outside = area.response.clicked_elsewhere() && !resp.clicked() && !ui.rect_contains_pointer(rect);"),
-        "a pick inside the list is not treated as an outside click"
+        menu.contains("width: ui.available_width().min(card_cap(self.prefs.wide_cards, 400.0)),"),
+        "select menu keeps fork wide_cards cap"
+    );
+    assert!(menu.contains("self.menu_picks.get(&key)"), "reads upstream menu_picks state");
+    assert!(menu.contains("actions.push(UiAction::OpenSelect(menu));"), "opens menu via upstream OpenSelect");
+    assert!(menu.contains("actions.push(UiAction::CloseSelect(menu));"), "closes menu via upstream CloseSelect");
+    assert!(!src.contains("select_picks"), "superseded fork select_picks stays removed");
+    assert!(!src.contains("fn toggle_pick("), "superseded fork toggle_pick stays removed");
+    assert!(
+        src.contains("let w = if inside { ui.available_width() } else { ui.available_width().min(card_cap(self.prefs.wide_cards, 600.0)) };"),
+        "collapsible card keeps fork wide_cards cap"
     );
     assert!(
-        menu.contains("actions.push(UiAction::PickOption { msg: m.id, custom_id: custom_id.clone(), value: o.value.clone(), max, base: picks.clone() });"),
-        "multi rows toggle client-side picks"
+        src.contains("let w = ui.available_width().min(card_cap(self.prefs.wide_cards, 520.0));"),
+        "media_gallery_ui keeps fork wide_cards cap"
     );
-    assert!(
-        menu.contains("actions.push(UiAction::Interact { channel: m.channel_id, msg: m.id, component_type: c.kind, custom_id: custom_id.clone(), values: Some(vec![o.value.clone()]) });"),
-        "single-select rows still send immediately"
-    );
-    assert!(menu.contains("let footer_h = if multi { 44.0 } else { 0.0 };"), "multi menu reserves the Done footer");
-    assert!(menu.contains(".max_height(list_h - 2.0 - footer_h)"), "the option scroll leaves room for the footer");
-    assert!(menu.contains("let ok = can_submit(picks.len(), min);"), "Done disabled below min_values");
-    assert!(menu.contains("values: Some(picks_in_option_order(&c.options, &picks))"), "submit sends picks in option order");
-    assert!(menu.contains("self.select_picks.get(&(m.id, custom_id.clone()))"), "picks are read by message and custom_id");
 }
 
 #[test]
-fn chat_keeps_fork_pick_option_wiring_with_upstream_toggle_select() {
+fn chat_keeps_upstream_open_close_select_and_fork_composer_scroll_with_theirs() {
     let src = lf(CHAT);
+    assert!(src.contains("OpenSelect(egui::Id),"), "upstream OpenSelect action present");
+    assert!(src.contains("CloseSelect(egui::Id),"), "upstream CloseSelect action present");
+    assert!(!src.contains("PickOption {"), "superseded fork PickOption stays removed");
+    assert!(!src.contains("ToggleSelect("), "superseded ToggleSelect stays removed");
+    assert!(src.contains("UiAction::OpenSelect(menu) => self.open_select = Some(menu),"), "OpenSelect handler kept");
     assert!(
-        src.contains("PickOption { msg: Id, custom_id: String, value: String, max: usize, base: Vec<String> },"),
-        "fork PickOption action present"
+        src.contains("UiAction::CloseSelect(menu) => self.open_select = self.open_select.filter(|open| *open != menu),"),
+        "CloseSelect handler kept"
     );
-    assert!(src.contains("ToggleSelect(egui::Id),"), "upstream ToggleSelect takes the draw-site egui::Id");
-    assert!(!src.contains("ToggleSelect { msg: Id, custom_id: String }"), "old tuple-keyed ToggleSelect stays out");
-    let pick = block(&src, "UiAction::PickOption { msg, custom_id, value, max, base } => {", "UiAction::ToggleSelect(menu) =>");
-    assert!(pick.contains("super::embeds::toggle_pick(&mut picks, &value, max);"), "pick toggles the pending list");
-    assert!(pick.contains("self.select_picks.insert((msg, custom_id), picks);"), "pick stores per message+component");
     assert!(
-        src.contains("UiAction::ToggleSelect(menu) => self.open_select = Some(menu).filter(|m| self.open_select != Some(*m)),"),
-        "upstream one-line toggle kept"
+        src.contains("let scrolled = composer_scroll(ui, ch, id, &mut draft, w, t.text_normal, theirs_h, &mut layouter);"),
+        "composer uses fork composer_scroll with upstream theirs_h support"
     );
     let app = lf(APP);
     assert!(app.contains("pub open_select: Option<egui::Id>,"), "open_select stores the draw-site id");
     assert!(
-        app.contains("pub select_picks: std::collections::HashMap<(Id, String), Vec<String>>,"),
-        "fork select_picks map stays"
+        app.contains("pub menu_picks: HashMap<(Id, String), Vec<discord::model::SelectOption>>,"),
+        "upstream menu_picks map stays"
     );
-    assert!(
-        app.contains("self.open_select = None;\n        self.select_picks.clear();"),
-        "session reset clears both the open menu and the pending picks"
-    );
+    assert!(!app.contains("select_picks"), "superseded fork select_picks stays removed from app.rs");
+    assert!(app.contains("fn thread_member_tick(&mut self)"), "fork thread_member_tick kept");
+    assert!(app.contains("pub fn api_form(&mut self"), "upstream api_form kept");
     let inter = lf(INTERACTIONS);
     let start = block(&inter, "pub(super) fn start_interaction(", "if self.interaction.is_some()");
-    assert!(start.contains("self.open_select = None;"), "interaction closes the menu");
-    assert!(start.contains("self.select_picks.remove(&(msg, custom_id.clone()));"), "interaction drops its pending picks");
+    assert!(start.contains("values: Option<Vec<SelectOption>>"), "start_interaction takes upstream SelectOption list");
+    assert!(!inter.contains("select_picks"), "superseded fork select_picks stays removed from interactions.rs");
 }
 
 #[test]
@@ -276,10 +274,12 @@ fn tray_reexports_close_notification_and_toast_without_removed_fork_items() {
         "is_foreground",
         "notify",
         "others_running",
+        "picks_read",
         "remove",
         "round_corners",
         "set_app_icon",
         "set_badge",
+        "set_main_window",
         "set_quitting",
         "set_tray_state",
         "taskbar_restarted",
@@ -322,6 +322,7 @@ fn sidebar_keeps_upstream_voice_rows_and_one_ordered_thread_secondary_click() {
         arm.contains("thread_row(ui, row_id, t, chosen, unread, muted, mentions, name, last, layout.height)"),
         "upstream thread_row signature"
     );
+    assert!(arm.contains("arrow::drawn(ui, Place::Channel(*id), resp.rect);"), "upstream AI arrow place kept");
     assert_eq!(arm.matches("resp.secondary_clicked()").count(), 1, "one thread secondary_click handler");
     assert_eq!(arm.matches("channel_menu = resp.interact_pointer_pos().map(|p| (*id, p));").count(), 1, "one thread menu open site");
     let click = arm.find("if resp.clicked() {").expect("thread click selects");

@@ -6,12 +6,14 @@
 // RustCord changes: RustCord's source list (cloaked and desktop windows skipped), frame
 // buffers recycled from the encoder, one-frame thumbnails, a failed system-audio loopback
 // no longer ends the share, the pointer is drawn by the share instead of by Windows, whole
-// screens go through Desktop Duplication on Windows 10 (duplication_windows.rs), and a game
-// whose exclusive fullscreen froze the picture is made capturable (fullscreen_windows.rs).
+// screens go through Desktop Duplication on Windows 10, or where Windows Graphics Capture has
+// stopped answering (duplication_windows.rs), windows are recorded there by their preview, or
+// draw themselves (borderless_windows.rs), and a game whose exclusive fullscreen froze the
+// picture is made capturable (fullscreen_windows.rs).
 //! Windows Graphics Capture of one monitor or window (via `windows-capture`).
 use super::{AudioChunk, NativeSource, RawFrame, Settings, SourceId};
 use std::sync::{
-    Arc, OnceLock,
+    Arc, Mutex, OnceLock, PoisonError,
     atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::{Receiver, SyncSender},
 };
@@ -37,6 +39,8 @@ use windows_capture_d3d::Win32::Graphics::Direct3D11::{
 
 #[path = "audio_windows.rs"]
 mod audio;
+#[path = "borderless_windows.rs"]
+mod borderless;
 #[path = "cursor_windows.rs"]
 mod cursor;
 #[path = "duplication_windows.rs"]
@@ -46,6 +50,7 @@ mod follow;
 #[path = "fullscreen_windows.rs"]
 mod fullscreen;
 
+pub use audio::{note_what_started_this, runs_above, tell_successor};
 pub(crate) use audio::{playing as playing_apps, OneApp};
 pub(crate) use cursor::Pointer;
 pub(crate) use follow::Followed;
@@ -58,6 +63,8 @@ const MAX_SOURCE_HEIGHT: u32 = 4320;
 const MAX_FRAME_WIDTH: u32 = 3840;
 const MAX_FRAME_HEIGHT: u32 = 2160;
 const MAX_RAW_BYTES: usize = MAX_FRAME_WIDTH as usize * MAX_FRAME_HEIGHT as usize * 4;
+/// With what lies beside a window in the picture it draws of itself.
+const MAX_SOURCE_BYTES: usize = MAX_SOURCE_WIDTH as usize * MAX_SOURCE_HEIGHT as usize * 4;
 
 fn bounded_name(mut name: String) -> String {
     if name.len() > MAX_NAME_BYTES {
@@ -268,11 +275,15 @@ fn find_window(id: u64) -> Result<Window, &'static str> {
         .ok_or("Selected window is no longer available")
 }
 
+#[derive(Clone)]
 struct Flags {
     frames: SyncSender<RawFrame>,
     /// Buffers the encoder no longer needs, reused instead of allocating per frame.
-    recycle: Option<Receiver<Vec<u8>>>,
+    recycle: Option<Arc<Mutex<Receiver<Vec<u8>>>>>,
     stop: Arc<AtomicBool>,
+    /// Set for a session that is given up: it opens too late to be used, or its share goes on
+    /// another way. Each has its own ([`start_item`]).
+    given_up: Arc<AtomicBool>,
     pending: Arc<AtomicBool>,
     next_frame: Instant,
     interval: Duration,
@@ -280,9 +291,20 @@ struct Flags {
     once: bool,
     /// When the shared picture last changed (not for thumbnails).
     freshness: Option<Arc<fullscreen::Freshness>>,
+    /// For a session that records a window's preview instead of the window.
+    preview: Option<borderless::Previewed>,
 }
 
 impl Flags {
+    /// How long until `due` can be true, for whoever takes the pictures instead of being
+    /// handed them.
+    fn due_in(&self) -> Duration {
+        if self.pending.load(Ordering::Acquire) {
+            return Duration::from_millis(1);
+        }
+        self.next_frame.saturating_duration_since(Instant::now() + Duration::from_millis(2))
+    }
+
     /// Whether a picture that just arrived should go out: the frame rate allows it and the
     /// encoder took the last one. A `true` holds the encoder's slot until `deliver`.
     fn due(&mut self) -> bool {
@@ -319,10 +341,12 @@ impl Flags {
         height: u32,
     ) -> Result<(), &'static str> {
         let (row_bytes, data_len) = frame_bytes(width, height)?;
+        // (What lies between the rows needn't be there after the last one.)
         let source_len = stride
-            .checked_mul(height as usize)
+            .checked_mul(height as usize - 1)
+            .and_then(|before| before.checked_add(row_bytes))
             .ok_or("Captured frame stride is invalid")?;
-        if stride < row_bytes || source_len > MAX_RAW_BYTES {
+        if stride < row_bytes || source_len > MAX_SOURCE_BYTES {
             return Err("Captured frame stride exceeds the 4K limit");
         }
         if source.len() < source_len {
@@ -331,30 +355,39 @@ impl Flags {
         let mut data = self
             .recycle
             .as_ref()
-            .and_then(|recycle| recycle.try_recv().ok())
+            .and_then(|recycle| recycle.try_lock().ok()?.try_recv().ok())
             .unwrap_or_default();
         data.clear();
         data.reserve_exact(data_len);
-        for row in source[..source_len].chunks_exact(stride) {
+        for row in source[..source_len].chunks(stride) {
             data.extend_from_slice(&row[..row_bytes]);
         }
         // (The pointer isn't in it yet: one moving over a frozen game is no new picture.)
         if let Some(freshness) = &self.freshness {
             freshness.record(&data, width, height);
         }
-        if self
-            .frames
-            .try_send(RawFrame {
-                width,
-                height,
-                stride: row_bytes,
-                data,
-            })
-            .is_err()
-        {
-            self.pending.store(false, Ordering::Release);
+        let frame = RawFrame {
+            width,
+            height,
+            stride: row_bytes,
+            data,
+        };
+        let frame = match &self.preview {
+            Some(preview) => preview.first_look(frame, &self.pending),
+            None => Some(frame),
+        };
+        if let Some(frame) = frame {
+            self.pass_on(frame);
         }
         Ok(())
+    }
+
+    /// Passes on a picture that holds the encoder's slot. (Not one of a session that was given
+    /// up while it was read.)
+    fn pass_on(&self, frame: RawFrame) {
+        if self.given_up.load(Ordering::Acquire) || self.frames.try_send(frame).is_err() {
+            self.pending.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -486,11 +519,14 @@ impl GraphicsCaptureApiHandler for Handler {
         frame: &mut Frame,
         control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
-        if self.flags.stop.load(Ordering::Acquire) {
+        if self.flags.stop.load(Ordering::Acquire) || self.flags.given_up.load(Ordering::Acquire) {
             control.stop();
             return Ok(());
         }
-        if !self.flags.due() {
+        if let Some(freshness) = &self.flags.freshness {
+            freshness.arrived();
+        }
+        if self.flags.preview.as_ref().is_some_and(|preview| !preview.shows_it()) || !self.flags.due() {
             return Ok(());
         }
         let width = frame.width();
@@ -511,7 +547,11 @@ impl GraphicsCaptureApiHandler for Handler {
     }
 
     fn on_closed(&mut self) -> Result<(), Self::Error> {
-        self.flags.stop.store(true, Ordering::Release);
+        if let Some(preview) = &self.flags.preview {
+            preview.close();
+        } else if !self.flags.given_up.load(Ordering::Acquire) {
+            self.flags.stop.store(true, Ordering::Release);
+        }
         Ok(())
     }
 }
@@ -525,10 +565,30 @@ pub(crate) struct Capture {
     pointer: Option<Pointer>,
 }
 
-/// A running capture, through either of Windows' two ways.
+/// Windows Graphics Capture recording a source.
+struct Recording {
+    control: CaptureControl<Handler, &'static str>,
+    given_up: Arc<AtomicBool>,
+}
+
+impl Recording {
+    fn stop(self) {
+        let _ = self.control.stop();
+    }
+
+    /// Stops it, and the share goes on another way.
+    fn give_up(self) {
+        // (So that its end isn't taken for the share's.)
+        self.given_up.store(true, Ordering::Release);
+        self.stop();
+    }
+}
+
+/// A running capture, in one of three ways.
 enum Started {
-    Graphics(CaptureControl<Handler, &'static str>),
+    Graphics(Recording),
     Duplication(duplication::Duplication),
+    Borderless(borderless::Borderless),
 }
 
 impl Started {
@@ -542,11 +602,10 @@ impl Started {
 
     fn stop(self) {
         match self {
-            Started::Graphics(control) => {
-                let _ = control.stop();
-            }
+            Started::Graphics(recording) => recording.stop(),
             // Dropping it ends its thread.
             Started::Duplication(duplication) => drop(duplication),
+            Started::Borderless(window) => drop(window),
         }
     }
 }
@@ -561,6 +620,8 @@ pub(crate) struct Outputs {
     /// Secure stream media (gates system audio).
     pub ready: Arc<AtomicBool>,
     pub audio_epoch: Arc<AtomicU64>,
+    /// Told when there is a picture and no sound for it, or not the one meant.
+    pub sound: Arc<crate::stats::SoundNotices>,
     /// A frame the encoder has not taken yet; capture skips frames meanwhile.
     pub pending: Arc<AtomicBool>,
     /// The worker's cancellation: a stopped share gives up a pending consent wait.
@@ -584,21 +645,24 @@ impl Capture {
             stop,
             ready,
             audio_epoch,
+            sound,
             pending,
             cancel,
         } = outputs;
         let freshness = Arc::new(fullscreen::Freshness::new());
         let flags = Flags {
             frames,
-            recycle: Some(recycle),
+            recycle: Some(Arc::new(Mutex::new(recycle))),
             stop,
+            given_up: Arc::default(),
             pending,
             next_frame: Instant::now(),
             interval: Duration::from_secs_f64(1.0 / f64::from(settings.fps)),
             once: false,
             freshness: Some(freshness.clone()),
+            preview: None,
         };
-        let mut app = None;
+        let mut shared = audio::Shared::Screen;
         let (started, target) = match settings.source {
             SourceId::Display(id) => {
                 let monitor = find_monitor(id)?;
@@ -608,9 +672,8 @@ impl Capture {
             SourceId::Window(id) => {
                 let window = find_window(id)?;
                 let target = window.pointer_target();
-                app = audio::app_of(HWND(window.as_raw_hwnd()));
-                let started = start_item(window, flags, &cancel)?;
-                (Started::Graphics(started), target)
+                shared = audio::Shared::Window(audio::app_of(HWND(window.as_raw_hwnd())));
+                (start_window(window, flags, &cancel)?, target)
             }
             SourceId::Camera(_) => return Err("A camera is not a screen source"),
             SourceId::Portal | SourceId::X11Desktop => {
@@ -620,8 +683,11 @@ impl Capture {
         // System audio is best effort: without it (older Windows, no output device) the
         // video share continues and the transport sends no soundshare packets.
         let audio = audio.and_then(|send| {
-            audio::Audio::start(send, ready, audio_epoch, app)
-                .inspect_err(|error| log::warn!("Go Live: sharing without system audio ({error})"))
+            audio::Audio::start(send, ready, audio_epoch, shared, sound.clone())
+                .inspect_err(|error| {
+                    log::warn!("Go Live: sharing without system audio ({error})");
+                    sound.silent();
+                })
                 .ok()
         });
         let pointer = (settings.cursor && !started.has_pointer()).then(|| Pointer::new(target));
@@ -631,6 +697,11 @@ impl Capture {
             watch: Some(Watch::new(target, freshness)),
             pointer,
         })
+    }
+
+    /// Whether Windows Graphics Capture brings its pictures (not Desktop Duplication).
+    pub(crate) fn by_graphics_capture(&self) -> bool {
+        matches!(self.started, Some(Started::Graphics(_)))
     }
 
     /// What unfreezes a game in exclusive fullscreen, for the share to run (once).
@@ -651,6 +722,10 @@ trait Item:
     fn dimensions(&self) -> Option<(u32, u32)>;
     /// Converts the source once, so Windows can answer with its permission decision.
     fn probe(&self) -> Result<(), &'static str>;
+    /// Whether Windows takes it.
+    fn taken(&self) -> bool {
+        TryInto::<windows_capture::settings::GraphicsCaptureItemType>::try_into(*self).is_ok()
+    }
     fn pointer_target(&self) -> cursor::Target;
 }
 
@@ -684,50 +759,210 @@ impl Item for Window {
 
 /// A whole screen. On Windows 10 it goes through Desktop Duplication, as Windows Graphics
 /// Capture draws a border around it there that nothing turns off; Windows Graphics Capture
-/// takes over where Desktop Duplication can't be used.
-fn start_display(
-    monitor: Monitor,
-    mut flags: Flags,
-    cancel: &AtomicBool,
-) -> Result<Started, &'static str> {
-    if !GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false) {
-        let Some((width, height)) = monitor.dimensions() else {
-            return Err("Selected source dimensions are unavailable");
-        };
-        if width == 0 || height == 0 || width > MAX_SOURCE_WIDTH || height > MAX_SOURCE_HEIGHT {
-            return Err("Selected source exceeds the capture limit");
-        }
-        let screen = windows::Win32::Graphics::Gdi::HMONITOR(monitor.as_raw_hmonitor());
-        match duplication::start(screen, flags) {
-            Ok(duplication) => return Ok(Started::Duplication(duplication)),
-            Err(refused) => {
-                let (reason, returned) = *refused;
-                log::info!(
-                    "Go Live: Desktop Duplication unavailable ({reason}), using Windows Graphics Capture"
-                );
-                flags = returned;
-            }
+/// takes over where Desktop Duplication can't be used. On Windows 11 it is the other way
+/// round: Desktop Duplication takes over where Windows Graphics Capture doesn't answer.
+fn start_display(monitor: Monitor, flags: Flags, cancel: &AtomicBool) -> Result<Started, &'static str> {
+    if draws_border() {
+        match duplicate(monitor, flags.clone(), cancel) {
+            Ok(started) => return Ok(started),
+            Err(reason) => log::info!("Go Live: Desktop Duplication unavailable ({reason}), using Windows Graphics Capture"),
         }
     }
-    start_item(monitor, flags, cancel).map(Started::Graphics)
+    let refused = match start_item(monitor, flags.clone(), cancel) {
+        Ok(started) => return Ok(Started::Graphics(started)),
+        Err(Refused::Because(reason)) if !draws_border() || cancel.load(Ordering::Acquire) => return Err(reason),
+        Err(refused) => refused.reason(STUCK),
+    };
+    // (On Windows 10 what is left is for graphics cards too old for either, #727.)
+    let otherwise = if draws_border() {
+        borderless::start_screen(monitor, flags, cancel).map(Started::Borderless)
+    } else {
+        duplicate(monitor, flags, cancel)
+    };
+    otherwise.map_err(|reason| {
+        log::warn!("Go Live: the screen can't be shared any other way either ({reason})");
+        refused
+    })
+}
+
+/// A single window. On Windows 10 by its preview, for the border Windows Graphics Capture draws
+/// there as well, and on Windows 11 if it doesn't take the window itself. Where it can't be used
+/// or doesn't answer, the window draws itself. (Never the whole screen in the window's place: that
+/// would show more than was picked.)
+fn start_window(window: Window, flags: Flags, cancel: &AtomicBool) -> Result<Started, &'static str> {
+    use borderless::Way;
+    let without = |way| {
+        borderless::start(HWND(window.as_raw_hwnd()), flags.clone(), way, cancel)
+            .map(Started::Borderless)
+            .inspect_err(|reason| log::info!("Go Live: the window can't be shared that way ({way:?}: {reason})"))
+    };
+    let preview_first = draws_border();
+    if preview_first && let Ok(started) = without(Way::Preview) {
+        return Ok(started);
+    }
+    let refused = match start_item(window, flags.clone(), cancel) {
+        Ok(started) => return Ok(Started::Graphics(started)),
+        Err(refused) => refused,
+    };
+    let otherwise = match refused {
+        // (What the privacy settings forbid stays forbidden.)
+        Refused::Because(reason) if reason == DENIED || cancel.load(Ordering::Acquire) => Err(reason),
+        Refused::Because(NOT_THIS_WINDOW) if !preview_first => without(Way::Preview).or_else(|_| without(Way::Drawn)),
+        // (Anything else, on a graphics card too old for it for example, #727.)
+        Refused::Because(_) | Refused::NoAnswer => without(Way::Drawn),
+    };
+    otherwise.map_err(|_| refused.reason(STUCK_WINDOW))
+}
+
+/// Whether Windows Graphics Capture draws a border that nothing turns off: on Windows 10.
+fn draws_border() -> bool {
+    stay_loaded();
+    !GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false)
+}
+
+/// Keeps Windows Graphics Capture loaded from its first use on. The `windows` crate remembers
+/// where it is, and Windows unloads it once no thread uses it any more: the next use then
+/// crashed. (RustCord's own window keeps it loaded, too.) It also lets every thread use it.
+#[allow(unsafe_code)]
+fn stay_loaded() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    // SAFETY: Counts one more user of the multithreaded apartment, which there is from then on.
+    ONCE.call_once(|| {
+        let _ = unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() };
+    });
+}
+
+/// A whole screen through Desktop Duplication. It may have to wait: a share that is just ending
+/// still holds the screen for a moment.
+fn duplicate(monitor: Monitor, flags: Flags, cancel: &AtomicBool) -> Result<Started, &'static str> {
+    let Some((width, height)) = monitor.dimensions() else {
+        return Err("Selected source dimensions are unavailable");
+    };
+    if width == 0 || height == 0 || width > MAX_SOURCE_WIDTH || height > MAX_SOURCE_HEIGHT {
+        return Err("Selected source exceeds the capture limit");
+    }
+    let screen = windows::Win32::Graphics::Gdi::HMONITOR(monitor.as_raw_hmonitor());
+    let asked = Instant::now();
+    loop {
+        match duplication::start(screen, flags.clone()) {
+            Ok(duplication) => return Ok(Started::Duplication(duplication)),
+            Err(duplication::Error::Lost | duplication::Error::Held)
+                if asked.elapsed() < SCREEN_WAIT && !cancel.load(Ordering::Acquire) =>
+            {
+                std::thread::sleep(CONSENT_POLL);
+            }
+            Err(error) => return Err(error.reason()),
+        }
+    }
+}
+
+/// How long Windows Graphics Capture gets to open a session; a working one takes well under a
+/// second. Its service can get stuck (#750): opening a session then never returns, in any
+/// application, and a share would stay black for whoever watches it, without an error.
+pub(crate) const ANSWER_WAIT: Duration = Duration::from_secs(4);
+/// How long a preview's window may take to be listed by Alt + Tab. Windows 10 records no other
+/// windows, and lists a new one only a moment after it is shown.
+const LISTED_WAIT: Duration = Duration::from_secs(2);
+/// For how long it isn't asked again after that: each unanswered try leaves a thread behind in
+/// Windows' call.
+const STUCK_KEPT: Duration = Duration::from_secs(30);
+/// How long a share waits for its screen to be free for Desktop Duplication.
+const SCREEN_WAIT: Duration = Duration::from_secs(2);
+const STUCK: &str = "Windows' screen capture isn't responding. Restart your PC and try again.";
+const STUCK_WINDOW: &str =
+    "Windows' screen capture isn't responding. Share your whole screen instead, or restart your PC.";
+
+/// When Windows Graphics Capture last gave no answer.
+static NO_ANSWER: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Whether it gave none a moment ago.
+fn stuck() -> bool {
+    NO_ANSWER.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|at| at.elapsed() < STUCK_KEPT)
+}
+
+/// Windows Graphics Capture doesn't answer, or opened a session that brings nothing.
+pub(crate) fn no_answer() {
+    log::warn!("Go Live: Windows Graphics Capture isn't responding on this PC");
+    *NO_ANSWER.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+}
+
+/// For a source it was capturing until a moment ago, it is worth asking.
+pub(crate) fn ask_again() {
+    *NO_ANSWER.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+/// Why a session didn't open.
+enum Refused {
+    /// Windows says no, or the source can't be captured.
+    Because(&'static str),
+    /// Windows doesn't answer (see [`ANSWER_WAIT`]).
+    NoAnswer,
+}
+
+impl Refused {
+    fn reason(self, no_answer: &'static str) -> &'static str {
+        match self {
+            Refused::Because(reason) => reason,
+            Refused::NoAnswer => no_answer,
+        }
+    }
+}
+
+impl From<&'static str> for Refused {
+    fn from(reason: &'static str) -> Self {
+        Refused::Because(reason)
+    }
+}
+
+/// What `work`, on a thread of its own, returns within `limit`. If it takes longer (or `cancel`
+/// is set meanwhile) it is left behind, and what it returns after all goes to `late`.
+fn within<T: Send + 'static>(
+    limit: Duration,
+    cancel: &AtomicBool,
+    work: impl FnOnce() -> T + Send + 'static,
+    late: impl FnOnce(T) + Send + 'static,
+) -> Option<T> {
+    let (done, finished) = std::sync::mpsc::sync_channel(0);
+    std::thread::Builder::new()
+        .name("rustcord-capture-open".into())
+        .spawn(move || {
+            if let Err(unwanted) = done.send(work()) {
+                late(unwanted.0);
+            }
+        })
+        .ok()?;
+    let asked = Instant::now();
+    while asked.elapsed() < limit && !cancel.load(Ordering::Acquire) {
+        match finished.recv_timeout(CONSENT_POLL) {
+            Ok(value) => return Some(value),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+    None
 }
 
 fn start_item<T: Item>(
     item: T,
     flags: Flags,
     cancel: &AtomicBool,
-) -> Result<CaptureControl<Handler, &'static str>, &'static str> {
+) -> Result<Recording, Refused> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(CANCELLED.into());
+    }
     let Some((width, height)) = item.dimensions() else {
-        return Err("Selected source dimensions are unavailable");
+        return Err("Selected source dimensions are unavailable".into());
     };
     if width == 0 || height == 0 || width > MAX_SOURCE_WIDTH || height > MAX_SOURCE_HEIGHT {
-        return Err("Selected source exceeds the capture limit");
+        return Err("Selected source exceeds the capture limit".into());
     }
+    if stuck() {
+        return Err(Refused::NoAnswer);
+    }
+    stay_loaded();
     // Windows 11 keeps a per-application consent; asking shows its prompt once and lists the app
     // in Settings. The answer isn't final (see `request_access`): the item and session below are.
     request_access(cancel)?;
-    // The item conversion can still refuse the source (a protected window, for example).
-    item.probe()?;
     // (See `Started::has_pointer`.)
     let cursor = if GraphicsCaptureApi::is_cursor_settings_supported().unwrap_or(false) {
         CursorCaptureSettings::WithoutCursor
@@ -741,14 +976,17 @@ fn start_item<T: Item>(
         } else {
             MinimumUpdateIntervalSettings::Default
         };
+    // (Its own: if this one is given up, what shares the source instead goes on.)
+    let given_up = Arc::new(AtomicBool::new(false));
+    let flags = Flags { given_up: given_up.clone(), ..flags };
+    let may_be_listed_late = flags.preview.is_some();
     let native = NativeSettings::new(
         item,
         cursor,
-        // Hide the border where supported; older Windows must keep the system default.
-        if GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false) {
-            DrawBorderSettings::WithoutBorder
-        } else {
+        if draws_border() {
             DrawBorderSettings::Default
+        } else {
+            DrawBorderSettings::WithoutBorder
         },
         SecondaryWindowSettings::Default,
         minimum_update,
@@ -756,29 +994,75 @@ fn start_item<T: Item>(
         ColorFormat::Bgra8,
         flags,
     );
-    Handler::start_free_threaded(native).map_err(|error| start_failure(&error))
+    let unwanted = given_up.clone();
+    let open = move || {
+        let asked = Instant::now();
+        let waits = || asked.elapsed() < LISTED_WAIT && !unwanted.load(Ordering::Acquire);
+        while may_be_listed_late && waits() && !item.taken() {
+            std::thread::sleep(CONSENT_POLL);
+        }
+        if unwanted.load(Ordering::Acquire) {
+            return Err(CANCELLED);
+        }
+        // The item conversion can still refuse the source (a protected window, for example).
+        item.probe()?;
+        Handler::start_free_threaded(native).map_err(|error| start_failure(&error))
+    };
+    let opened = within(ANSWER_WAIT, cancel, open, |late| {
+        if let Ok(control) = late {
+            let _ = control.stop();
+        }
+    });
+    match opened {
+        Some(Ok(control)) => Ok(Recording { control, given_up }),
+        Some(Err(reason)) => Err(reason.into()),
+        None => {
+            given_up.store(true, Ordering::Release);
+            if cancel.load(Ordering::Acquire) {
+                return Err(CANCELLED.into());
+            }
+            no_answer();
+            Err(Refused::NoAnswer)
+        }
+    }
 }
 
-/// One still of a source: its first captured frame, within half a second.
+/// One still of a source: its first captured frame, within half a second. On Windows 10 neither
+/// of Windows' captures is started for it: one would draw its border around every source in the
+/// list, the other holds the screen a share may be about to start with.
 pub(crate) fn thumbnail(id: SourceId) -> Option<RawFrame> {
+    // (Waiting for one would only hold up the others.)
+    if source_minimized(id) {
+        return None;
+    }
     let (send, frames) = std::sync::mpsc::sync_channel(1);
     let stop = Arc::new(AtomicBool::new(false));
     let flags = Flags {
         frames: send,
         recycle: None,
         stop: stop.clone(),
+        given_up: Arc::default(),
         pending: Arc::new(AtomicBool::new(false)),
         next_frame: Instant::now(),
         interval: Duration::from_millis(1),
         once: true,
         freshness: None,
+        preview: None,
     };
+    if draws_border() {
+        let drawn = match id {
+            SourceId::Display(id) => borderless::screen_still(find_monitor(id).ok()?, flags),
+            SourceId::Window(id) => borderless::still(HWND(find_window(id).ok()?.as_raw_hwnd()), flags),
+            _ => false,
+        };
+        return frames.try_recv().ok().filter(|_| drawn);
+    }
     let cancel = AtomicBool::new(false);
     let started = match id {
         SourceId::Display(id) => start_display(find_monitor(id).ok()?, flags, &cancel),
-        SourceId::Window(id) => {
-            start_item(find_window(id).ok()?, flags, &cancel).map(Started::Graphics)
-        }
+        SourceId::Window(id) => start_item(find_window(id).ok()?, flags, &cancel)
+            .map(Started::Graphics)
+            .map_err(|refused| refused.reason(STUCK_WINDOW)),
         SourceId::Camera(_) | SourceId::Portal | SourceId::X11Desktop => return None,
     }
     .ok()?;
@@ -801,17 +1085,23 @@ impl Drop for Capture {
 const ACCESS_DENIED: u32 = 0x8007_0005;
 /// Windows 11 blocks programmatic capture for applications the owner has not allowed.
 const DENIED: &str = "Windows blocked screen capture for this app; allow it in Settings, Privacy & security, Screenshots and screen recording";
+const CANCELLED: &str = "Screen sharing was cancelled";
 /// How often a pending consent wait checks whether the share was cancelled.
 const CONSENT_POLL: Duration = Duration::from_millis(50);
+/// How long someone has to answer Windows' prompt before the capture is tried anyway.
+const CONSENT_WAIT: Duration = Duration::from_secs(30);
 
-/// Asks Windows for the programmatic capture consent, once per process.
+/// Asks Windows for the programmatic capture consent, and for leaving out the border it draws
+/// around what is captured, once per process.
 ///
-/// The call shows the system prompt where Windows has one and lists the app on the Settings
-/// page; the wait stays cancellable so a share stopped while the prompt is open releases the
-/// worker at once. Its answer is only advice: an unpackaged executable can be told it is denied
-/// (by its own switch or the whole PC's) while Windows still lets it capture, and Discord shares
-/// without asking at all. So a share only stops when the capture item or session itself is
-/// refused, and that refusal still names the setting.
+/// The calls show the system prompts where Windows has them and list the app on two Settings
+/// pages ("Screenshots and screen recording", and "Screenshot borders": without an entry there,
+/// Windows may draw the border whatever the capture asks for); the wait stays cancellable so a
+/// share stopped while a prompt is open releases the worker at once. Its answer is only advice:
+/// an unpackaged executable can be told it is denied (by its own switch or the whole PC's) while
+/// Windows still lets it capture, and Discord shares without asking at all. So a share only
+/// stops when the capture item or session itself is refused, and that refusal still names the
+/// setting.
 fn request_access(stop: &AtomicBool) -> Result<(), &'static str> {
     use windows::Graphics::Capture::{GraphicsCaptureAccess, GraphicsCaptureAccessKind};
     use windows_future::AsyncStatus;
@@ -819,24 +1109,19 @@ fn request_access(stop: &AtomicBool) -> Result<(), &'static str> {
     if ASKED.get().is_some() {
         return Ok(());
     }
-    // SAFETY: WinRT activation needs an initialized apartment on this worker thread; an
-    // already-initialized mode is harmless, since nothing here depends on the consent's answer.
-    #[allow(unsafe_code)]
-    unsafe {
-        let _ = windows::Win32::System::WinRT::RoInitialize(
-            windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
-        );
-    }
-    // Builds without the consent API report their decision through the capture item instead.
-    if let Ok(operation) =
-        GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Programmatic)
-    {
-        while operation.Status() == Ok(AsyncStatus::Started) {
-            if stop.load(Ordering::Acquire) {
-                return Err("Screen sharing was cancelled");
+    let ask = || {
+        let asked = Instant::now();
+        for kind in [GraphicsCaptureAccessKind::Programmatic, GraphicsCaptureAccessKind::Borderless] {
+            // Builds without the consent API report their decision through the capture item instead.
+            let Ok(operation) = GraphicsCaptureAccess::RequestAccessAsync(kind) else { return };
+            while operation.Status() == Ok(AsyncStatus::Started) && asked.elapsed() < CONSENT_WAIT {
+                std::thread::sleep(CONSENT_POLL);
             }
-            std::thread::sleep(CONSENT_POLL);
         }
+    };
+    within(CONSENT_WAIT, stop, ask, |()| {});
+    if stop.load(Ordering::Acquire) {
+        return Err(CANCELLED);
     }
     let _ = ASKED.set(());
     Ok(())
@@ -891,6 +1176,89 @@ fn start_failure(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_call_that_never_returns_is_given_up() {
+        let going = AtomicBool::new(false);
+        assert_eq!(within(Duration::from_secs(5), &going, || 7, |_| ()), Some(7));
+        // It returns after all, much later: what it opened is closed again.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (closed, late) = std::sync::mpsc::channel();
+        let asked = Instant::now();
+        let work = move || {
+            let _ = held.recv();
+            9
+        };
+        assert_eq!(within(Duration::from_millis(100), &going, work, move |n| closed.send(n).unwrap()), None);
+        assert!(asked.elapsed() < Duration::from_secs(5));
+        release.send(()).unwrap();
+        assert_eq!(late.recv_timeout(Duration::from_secs(5)), Ok(9));
+        // A share stopped meanwhile doesn't wait.
+        let asked = Instant::now();
+        let slow = || std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(within(Duration::from_secs(5), &AtomicBool::new(true), slow, |()| ()), None);
+        assert!(asked.elapsed() < Duration::from_millis(500));
+    }
+
+    /// A source that Windows never answers about.
+    #[derive(Clone, Copy)]
+    struct Stuck;
+
+    impl TryFrom<Stuck> for windows_capture::settings::GraphicsCaptureItemType {
+        type Error = &'static str;
+        fn try_from(_: Stuck) -> Result<Self, Self::Error> {
+            Err("nobody gets this far")
+        }
+    }
+
+    impl Item for Stuck {
+        fn dimensions(&self) -> Option<(u32, u32)> {
+            Some((640, 480))
+        }
+        fn probe(&self) -> Result<(), &'static str> {
+            std::thread::sleep(ANSWER_WAIT * 2);
+            Err("too late")
+        }
+        fn pointer_target(&self) -> cursor::Target {
+            cursor::Target::Window(HWND::default())
+        }
+    }
+
+    /// Windows' capture service stuck (#750), on this PC's main screen and a window there:
+    /// `cargo test -p voice --lib -- --ignored --nocapture stuck_service`.
+    #[test]
+    #[ignore]
+    fn a_stuck_service_still_shares_screens_and_windows() {
+        let (monitor, going) = (Monitor::primary().unwrap(), AtomicBool::new(false));
+        let (flags, received, stop) = test_flags(false, 30);
+        let refused = start_item(Stuck, flags.clone(), &going).map(|_| ());
+        assert!(matches!(refused, Err(Refused::NoAnswer)));
+        // (Giving that one up says nothing about what shares the source instead.)
+        let asked = Instant::now();
+        let started = start_display(monitor, flags.clone(), &going).unwrap();
+        assert!(matches!(started, Started::Duplication(_)));
+        let picture = received.recv_timeout(Duration::from_secs(2)).expect("no picture");
+        println!("{}x{} after {:?}", picture.width, picture.height, asked.elapsed());
+        assert!(picture.data.as_chunks::<4>().0.iter().any(|p| p[..3] != [0, 0, 0]), "a black picture");
+        started.stop();
+        assert!(!stop.load(Ordering::Acquire));
+        flags.pending.store(false, Ordering::Release);
+        let shared = |window: &Window| {
+            let wide = window_size(window).is_some_and(|(width, _)| width > 300);
+            wide && !cloaked(window) && !minimized(window) && window.title().is_ok_and(|title| !title.is_empty())
+        };
+        let window = Window::enumerate().unwrap().into_iter().find(shared).expect("no window to share");
+        let refused = start_item(window, flags.clone(), &going).map(|_| ()).map_err(|r| r.reason(STUCK_WINDOW));
+        assert_eq!(refused, Err(STUCK_WINDOW));
+        let asked = Instant::now();
+        let started = start_window(window, flags, &going).unwrap();
+        assert!(matches!(started, Started::Borderless(_)));
+        let picture = received.recv_timeout(Duration::from_secs(2)).expect("no picture of the window");
+        println!("a window, {}x{} after {:?}", picture.width, picture.height, asked.elapsed());
+        started.stop();
+        assert!(!stop.load(Ordering::Acquire));
+        *NO_ANSWER.lock().unwrap() = None;
+    }
+
     fn test_flags(
         once: bool,
         fps: u32,
@@ -901,11 +1269,13 @@ mod tests {
             frames,
             recycle: None,
             stop: stop.clone(),
+            given_up: Arc::default(),
             pending: Arc::new(AtomicBool::new(false)),
             next_frame: Instant::now(),
             interval: Duration::from_secs(1) / fps,
             once,
             freshness: None,
+            preview: None,
         };
         (flags, received, stop)
     }
@@ -932,10 +1302,10 @@ mod tests {
         let (flags, duplicated, _) = test_flags(false, 10);
         let duplicated_pending = flags.pending.clone();
         let started = Instant::now();
-        let duplication = duplication::start(screen, flags).map_err(|refused| refused.0).unwrap();
+        let duplication = duplication::start(screen, flags).map_err(|error| error.reason()).unwrap();
         let (flags, captured, _) = test_flags(false, 10);
         let captured_pending = flags.pending.clone();
-        let control = start_item(monitor, flags, &AtomicBool::new(false)).unwrap();
+        let control = start_item(monitor, flags, &AtomicBool::new(false)).map_err(|r| r.reason(STUCK)).unwrap();
         let mut last_duplicated: Option<RawFrame> = None;
         let mut last_captured: Option<RawFrame> = None;
         let mut closest = f64::MAX;
@@ -961,7 +1331,7 @@ mod tests {
             }
         }
         drop(duplication);
-        let _ = control.stop();
+        control.stop();
         let picture = last_duplicated.expect("no duplicated picture");
         let size = (monitor.width().unwrap(), monitor.height().unwrap());
         assert_eq!((picture.width, picture.height), size);
@@ -977,30 +1347,25 @@ mod tests {
 
         // A thumbnail: one picture, then the thread ends by itself.
         let (flags, received, _) = test_flags(true, 30);
-        let duplication = duplication::start(screen, flags).map_err(|refused| refused.0).unwrap();
+        let duplication = duplication::start(screen, flags).map_err(|error| error.reason()).unwrap();
         assert!(received.recv_timeout(Duration::from_millis(500)).is_ok());
         let ending = Instant::now();
         drop(duplication);
         assert!(ending.elapsed() < Duration::from_millis(200));
 
-        // A screen that can't be duplicated hands the flags back, and Windows Graphics
-        // Capture shares with them instead.
+        // A screen that can't be duplicated is shared by Windows Graphics Capture instead.
         let (flags, received, _) = test_flags(true, 30);
         let gone = windows::Win32::Graphics::Gdi::HMONITOR(std::ptr::dangling_mut());
-        let Err(refused) = duplication::start(gone, flags) else {
-            panic!("a screen that doesn't exist was duplicated");
-        };
-        let (reason, flags) = *refused;
-        assert_eq!(reason, "the screen is gone");
-        let control = start_item(monitor, flags, &AtomicBool::new(false)).unwrap();
+        assert_eq!(duplication::start(gone, flags.clone()).map(|_| ()).map_err(|error| error.reason()), Err("the screen is gone"));
+        let control = start_item(monitor, flags, &AtomicBool::new(false)).map_err(|r| r.reason(STUCK)).unwrap();
         assert!(received.recv_timeout(Duration::from_secs(1)).is_ok());
-        let _ = control.stop();
+        control.stop();
 
         // A running share: pictures keep coming at the frame rate while the screen changes,
         // and stopping is quick.
         let (flags, received, stop) = test_flags(false, 30);
         let pending = flags.pending.clone();
-        let duplication = duplication::start(screen, flags).map_err(|refused| refused.0).unwrap();
+        let duplication = duplication::start(screen, flags).map_err(|error| error.reason()).unwrap();
         let mut count = 0;
         let until = Instant::now() + Duration::from_secs(2);
         while Instant::now() < until {

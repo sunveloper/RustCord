@@ -79,19 +79,15 @@ Found while building the Windows installer from the composer-scroll-height-fix w
 
 - Fork-only. Settings -> Appearance -> Messages -> "Full-width cards"; prefs key `wide_cards` (`LocalPrefs`, default true; old prefs.json without the key follows the default). Off = upstream caps. Short non-wrapping classic embeds were half width until `card_min_width` (2026-12-10, owner screenshot); installed in `af407b3`, owner confirmation of the look still pending.
 - Helper `card_cap(wide, cap)` in `ui/embeds.rs` (tests: `cargo test -p rustcord card_cap`; prefs: `cargo test -p rustcord wide_cards`).
-- Follow the switch: classic embed `max_w` default (GRID_W+5) and rich-gallery 520; Components V2 container (600), section (560), media gallery (520; grid height capped 420 in wide mode), separator line (560), select menu (400, fills container).
+- Follow the switch: classic embed `max_w` default (GRID_W+5) and rich-gallery 520; Components V2 container (600), collapsible (`folds_ui`, 600 when standalone), section (560), media gallery (`media_gallery_ui`, 520, uses upstream mosaic), separator line (560), select menu (400, fills container).
 - Classic embed text column min width = `card_min_width(wide, floor, col_w, wrapped)`: wide on => always `col_w` (card fills `min(available_width, max_w)`, never shrinks to short text); wide off => shrink-to-content (`floor`) unless text wrapped. Tests: `cargo test -p rustcord card_min_width`. Other card kinds (V2 container/section, music card) already use `available_width().min(card_cap)`: unchanged.
 - Not changed: embed card widened to big media (media width + 32), single image `fit` limits (images never upscale), `max_media` 400x300, attachments in chat.rs (550), action-row `allocate_ui_with_layout`.
 - Upstream merge risk: `embeds.rs` width lines (`card_cap` call sites), `features.rs` `LocalPrefs`, `settings.rs` Messages section.
 
 ## Multi-select menus
 
-- Fork-only. A string select (`kind 3`) with `max_values > 1` is multi: option clicks toggle picks (list stays open), a `Done` footer submits all at once. Single-select (max_values 1/absent) unchanged: one click sends one value. NOT verified in the app.
-- State: `RustCord.select_picks: HashMap<(msg, custom_id), Vec<String>>` (`app.rs`, cleared on session reset and in `start_interaction` after submit). Until the first toggle the picks come from options with `default == true`.
-- Actions: `UiAction::PickOption { msg, custom_id, value, max, base }` handled in `ui/chat.rs`; helpers `toggle_pick`, `can_submit`, `picks_in_option_order`, `multi_label` in `ui/embeds.rs` (tests: `cargo test -p rustcord select_picks`). Done is enabled when picks >= `min_values` (default 1). Log: `op=select_submit msg= custom_id= count=` (no values).
-- Closed box label: comma-joined labels, `N selected` for more than 2.
-- Known nits (reviewer): `max_values` not clamped to Discord's 25; a `min_values` above `max_values` is unsatisfiable; picks for deleted messages stay until session reset; stale values (an option removed by an edit) still count in the length.
-- Upstream merge risk: `embeds.rs select_menu`, `chat.rs UiAction`, `app.rs` field, `interactions.rs start_interaction`.
+- Was a fork-only addition; superseded by upstream 0.4.68 (`menu_box`, `menu_picks`, `most_picks`, `picks_allowed`, `worth_telling`, `OpenSelect`/`CloseSelect`), which handles multi-select across all select kinds (`3|5|6|7|8`) and bot modals and submits on close.
+- The fork's `select_picks`, `PickOption`, `ToggleSelect`, `Done` footer, and `ui/embeds.rs` helpers (`toggle_pick`, `can_submit`, `picks_in_option_order`, `multi_label`, `BRAND`) were removed in the 2027-01-03 merge — do not re-add them. Keep `card_cap(self.prefs.wide_cards, 400.0)` in `select_menu`.
 
 ## Member list spinner
 - Symptom: right sidebar spins forever after 'Show Member List'. Root cause confirmed and fixed for threads/forum posts (see Root cause/Fix below); mitigation kept for other cases.

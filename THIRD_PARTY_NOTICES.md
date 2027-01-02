@@ -229,13 +229,56 @@ for its own prebuilt OpenH264 binaries; a build from source, as here, carries no
 licence. Screen capture uses [windows-capture](https://github.com/NiiightmareXD/windows-capture)
 2.0.1 (MIT); the hardware encoder is Windows' own Media Foundation.
 
+## vp8-decoder
+
+A stream that its sender encodes as VP8 is decoded with the
+[vp8-decoder](https://crates.io/crates/vp8-decoder) 0.1.3 crate (MIT OR Apache-2.0,
+Copyright (c) 2026 Alakazam Labs). It is a port of the reference decoder in RFC 6386,
+whose code and tables are under this licence:
+
+```
+Copyright (c) 2010, 2011, Google Inc.  All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+o  Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+
+o  Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in
+   the documentation and/or other materials provided with the
+   distribution.
+
+o  Neither the name of Google nor the names of its contributors may
+   be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
+INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
+BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS
+OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED
+AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY
+WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+```
+
 ## BoringSSL
 
 RustCord's connection to Discord (`crates/discord`: the API and the gateway) is made with
 [BoringSSL](https://boringssl.googlesource.com/boringssl), Google's TLS library, the one Chrome
 uses, so that the connection looks like the browser RustCord names. It is compiled from source by
-the [btls-sys](https://github.com/0x676e67/btls) 0.5.6 crate and used through
-[wreq](https://github.com/0x676e67/wreq) 0.16.5 and wreq-util 0.2.1 (all Apache-2.0).
+the [btls-sys](https://github.com/0x676e67/btls) crate, taken from its own repository (commit
+129887582a53), and used through [wreq](https://github.com/0x676e67/wreq) 0.16.5 and wreq-util 0.2.1
+(all Apache-2.0). `crates/vendor/wreq` is wreq 0.16.5 (its licence text is in the folder) without its
+examples and tests and with two changes: it can put a random value in front of the signature
+algorithms (`src/tls.rs`), and it spells the WebSocket's `Connection: Upgrade` as Chrome does.
 BoringSSL is under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0); its
 `third_party/fiat` code (fiat-crypto) is MIT OR Apache-2.0 OR BSD-1-Clause.
 
@@ -326,7 +369,16 @@ each folder), changed so text looks as it does in Chrome and so the window costs
 text is in the folder), changed for Windows (`src/host/wasapi`) and without its examples: microphone sound Windows
 flags as silent is silence, a microphone also opens in formats it has to be converted to, a
 microphone Windows blocks is told apart from one that is missing, and the default speaker and
-microphone still open after a sound device was unplugged.
+microphone still open after a sound device was unplugged. For Linux (`src/host/pulseaudio`), PulseAudio
+is reached over one shared connection under RustCord's name, its default devices are the server's
+to place and a silent microphone doesn't hold up the call.
+
+## arboard
+
+`crates/vendor/arboard` is [arboard](https://github.com/1Password/arboard) 3.7.0 (MIT OR Apache-2.0,
+its licence texts are in the folder) without its examples, changed for X11
+(`src/platform/linux/x11.rs`): copied text is handed over under every name it is offered by, so
+programs on Wayland can paste it.
 
 ## Discord's artwork and fonts
 

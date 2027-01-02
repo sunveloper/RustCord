@@ -7,8 +7,9 @@
 // software decoder) on Windows with OpenH264 as the fallback, straight to bounded RGBA
 // pictures published for the UI (no I420 sink, no diagnostics); a decoder is replaced only
 // when it fails, never because of queueing; a backlog is decoded without being shown;
-// keyframe requests are at least a second apart per source; statistics for the app.
-// RTP reassembly, reordering/repair, keyframe gating and decoder lifetimes follow Serein.
+// keyframe requests are at least a second apart per source; statistics for the app. What
+// comes through the retransmission stream is told apart from the video itself. RTP
+// reassembly, keyframe gating and decoder lifetimes follow Serein.
 //! Incoming Go Live video: bounded RTP reassembly per remote SSRC and decoding on a
 //! dedicated thread. Frames stay bounded (4K) and no video is ever written to disk.
 //! Discord's video signaling is unofficial; live interoperability is unverified.
@@ -21,7 +22,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
     time::{Duration, Instant},
@@ -37,6 +38,9 @@ pub(crate) const MAX_SOURCES: usize = 16;
 /// Decoders kept alive at once; each holds reference pictures for one remote user.
 const MAX_DECODERS: usize = 4;
 const QUEUE_BYTES: usize = 16 * 1024 * 1024;
+const QUEUE_PICTURES: usize = 64;
+/// Pictures handed to the decoder at once, when there is somewhere else to wait.
+const EASY_QUEUE: usize = 8;
 const START_CODE: [u8; 4] = [0, 0, 0, 1];
 /// A prediction that waited this long for the decoder is skipped, and the rest until a
 /// keyframe: the decoder cannot keep up. Shorter backlogs are decoded but not shown.
@@ -46,6 +50,13 @@ const MAX_UNSHOWN: Duration = Duration::from_millis(100);
 /// Keyframe requests (PLI) per source are at least this far apart. Each one costs the
 /// sender a large IDR and every viewer a quality dip, so recovery must not spam them.
 const PLI_INTERVAL: Duration = Duration::from_secs(1);
+/// After this many unanswered ones they get rarer: nobody may be sending at all.
+const PLI_EAGER: u32 = 5;
+/// A missing packet that froze the video this long is unlikely to come any more: a
+/// keyframe is asked for as well, and whichever comes first is used.
+const FROZEN: Duration = Duration::from_millis(500);
+/// The time until a repair can arrive, before it was ever measured (WebRTC's guess).
+const ROUND_TRIP: Duration = Duration::from_millis(100);
 /// Widest picture handed to the application: 1440p is shown 1:1, 4K is downscaled.
 pub(crate) const MAX_OUTPUT_WIDTH: usize = 2560;
 /// Live reception accepts UHD or portrait/ultrawide pictures within the same pixel budget.
@@ -65,6 +76,8 @@ pub(crate) struct Output {
     /// The stream's statistics (watching: decoder and receiver; streaming: encoder and
     /// sender), read through `WatchHandle::stats` / `StreamHandle::stats`.
     pub stats: Arc<Counters>,
+    /// How large the application shows the picture, in pixels (0: not known).
+    pub shown: AtomicU32,
 }
 impl Output {
     pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
@@ -72,6 +85,7 @@ impl Output {
             latest: Mutex::new(None),
             wake: Box::new(wake),
             stats: Arc::default(),
+            shown: AtomicU32::new(0),
         })
     }
     pub fn latest(&self) -> Option<crate::VideoFrame> {
@@ -96,6 +110,13 @@ pub(crate) struct DecoderQueue {
     active: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     /// Decoded pictures and decode timing, read by the transport.
     pub counters: Arc<DecoderCounters>,
+}
+
+impl DecoderQueue {
+    /// Whether the next picture would be decoded soon.
+    pub fn has_room(&self) -> bool {
+        self.pending.load(Ordering::Acquire) < EASY_QUEUE && self.bytes.available_permits() >= MAX_FRAME_BYTES
+    }
 }
 
 #[cfg(test)]
@@ -125,13 +146,22 @@ pub(crate) struct DecoderCounters {
     pub decode_us: AtomicU64,
 }
 
-/// A cleartext Annex-B access unit handed to the decoder thread.
+/// Video codec carried by an incoming stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum VideoCodec {
+    #[default]
+    H264,
+    Vp8,
+}
+
+/// A cleartext access unit (Annex-B for H.264, raw frame for VP8) handed to the decoder thread.
 pub(crate) struct Encoded {
     pub user: u64,
     pub data: Vec<u8>,
     pub keyframe: bool,
     /// Quarter turns clockwise to show the picture upright.
     pub rotation: u8,
+    pub codec: VideoCodec,
 }
 
 enum Decode {
@@ -294,19 +324,131 @@ impl Assembler {
     }
 }
 
+/// Strip the RFC 7741 VP8 RTP payload descriptor, returning `(start_of_partition_0, payload)`.
+fn strip_vp8_descriptor(payload: &[u8]) -> Option<(bool, &[u8])> {
+    let &b0 = payload.first()?;
+    let ext = b0 & 0x80 != 0;
+    let start = (b0 & 0x10 != 0) && (b0 & 0x07 == 0);
+    let mut i = 1usize;
+    if ext {
+        let &x = payload.get(i)?;
+        i += 1;
+        if x & 0x80 != 0 {
+            let &p = payload.get(i)?;
+            i += if p & 0x80 != 0 { 2 } else { 1 };
+        }
+        if x & 0x40 != 0 {
+            i += 1;
+        }
+        if x & 0x20 != 0 || x & 0x10 != 0 {
+            i += 1;
+        }
+    }
+    (i <= payload.len()).then(|| (start, &payload[i..]))
+}
+
+/// Reassembles RFC 7741 VP8 RTP payloads of one SSRC into raw VP8 frames.
+#[derive(Default)]
+pub(crate) struct Vp8Assembler {
+    timestamp: u32,
+    next_sequence: Option<u16>,
+    frame: Vec<u8>,
+    broken: bool,
+    started: bool,
+    lost: bool,
+}
+impl Vp8Assembler {
+    fn push(
+        &mut self,
+        sequence: u16,
+        timestamp: u32,
+        marker: bool,
+        payload: &[u8],
+    ) -> Option<Vec<u8>> {
+        if payload.is_empty() {
+            if self
+                .next_sequence
+                .is_some_and(|expected| expected != sequence)
+            {
+                self.broken = true;
+                self.lost = true;
+            }
+            self.next_sequence = Some(sequence.wrapping_add(1));
+            return None;
+        }
+        let Some((start, body)) = strip_vp8_descriptor(payload) else {
+            self.broken = true;
+            self.lost = true;
+            self.next_sequence = Some(sequence.wrapping_add(1));
+            if marker {
+                self.reset_frame();
+                self.started = false;
+            }
+            return None;
+        };
+        if self.started && timestamp != self.timestamp {
+            self.lost = true;
+            self.reset_frame();
+            self.started = false;
+        }
+        let gap = self
+            .next_sequence
+            .is_some_and(|expected| expected != sequence);
+        if self.started {
+            self.broken |= gap;
+        } else {
+            // This packet says whether a picture starts with it. What is missing before one
+            // that does isn't a part of it (a keyframe after a loss is still whole).
+            self.started = true;
+            self.timestamp = timestamp;
+            self.broken = !start;
+        }
+        self.lost |= gap;
+        self.next_sequence = Some(sequence.wrapping_add(1));
+        if !self.broken {
+            if self.frame.len() + body.len() > MAX_FRAME_BYTES {
+                self.broken = true;
+            } else {
+                self.frame.extend_from_slice(body);
+            }
+        }
+        self.lost |= self.broken;
+        if !marker {
+            return None;
+        }
+        let complete = (!self.broken && !self.frame.is_empty())
+            .then(|| std::mem::take(&mut self.frame));
+        self.lost |= complete.is_none();
+        self.reset_frame();
+        self.started = false;
+        complete
+    }
+    fn reset_frame(&mut self) {
+        self.frame.clear();
+        if self.frame.capacity() > 256 * 1024 {
+            self.frame = Vec::new();
+        }
+        self.broken = false;
+    }
+}
+
 /// Remote video SSRC ownership and per-source reassembly for one media transport.
 #[derive(Default)]
 struct Source {
+    codec: VideoCodec,
     assembler: Assembler,
+    vp8_assembler: Vp8Assembler,
     window: reorder::Window,
-    /// Forward original-sequence progress; duplicates/old RTX must not steal recovery.
-    activity: Option<(u16, Instant)>,
+    /// When video last came for it. Duplicates and repairs don't count: they must not
+    /// steal another layer's recovery.
+    active: Option<Instant>,
     last_pli: Option<Instant>,
-    /// The camera's latest orientation and the sequence number that carried it.
-    rotation: Option<(u16, u8)>,
+    /// Keyframe requests since then.
+    asked: u32,
+    /// Quarter turns clockwise to show the picture upright, as last announced.
+    rotation: u8,
 }
 
-#[derive(Default)]
 pub(crate) struct Receivers {
     sources: Vec<(u32, u64, Source)>,
     rtx: Vec<(u32, u32)>,
@@ -315,8 +457,23 @@ pub(crate) struct Receivers {
     /// Users asked for a fresh keyframe while their reference chain is still intact (video
     /// went quiet with nothing lost): their pictures keep being decoded meanwhile.
     refresh: Vec<u64>,
+    /// How long a request takes to be answered; missing packets are asked for that often.
+    round_trip: Duration,
     /// Depacketizer outcomes since the last `take_stats`.
     stats: ReceiveStats,
+}
+
+impl Default for Receivers {
+    fn default() -> Self {
+        Self {
+            sources: Vec::new(),
+            rtx: Vec::new(),
+            awaiting_keyframe: Vec::new(),
+            refresh: Vec::new(),
+            round_trip: ROUND_TRIP,
+            stats: ReceiveStats::default(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -326,9 +483,12 @@ pub(crate) struct ReceiveStats {
     pub complete: u64,
     pub repaired: u64,
     pub padding_packets: u64,
-    /// Packets given up on (their picture was incomplete), and repairs that came after.
+    /// Packets given up on (their picture was incomplete).
     pub lost_packets: u64,
-    pub late_repairs: u64,
+    /// Packets that had no place in the video: duplicates, probes, stray numbers.
+    pub ignored: u64,
+    /// How often the video went on somewhere else in its numbering.
+    pub restarts: u64,
     /// Complete predicted pictures refused while a keyframe was owed.
     pub refused: u64,
 }
@@ -338,6 +498,7 @@ pub(crate) struct Received {
     pub source: u32,
     pub timestamp: u32,
     pub rotation: u8,
+    pub codec: VideoCodec,
     pub data: Vec<u8>,
 }
 impl Receivers {
@@ -397,6 +558,12 @@ impl Receivers {
         self.rtx.push((rtx, media));
         Ok(())
     }
+    /// No retransmission SSRC was announced: Discord's is then the one after the video's.
+    pub fn assume_rtx(&mut self, media: u32) {
+        if !self.rtx.iter().any(|(_, known)| *known == media) {
+            let _ = self.announce_rtx(media, media.wrapping_add(1));
+        }
+    }
     /// RFC 4588: RTX payload starts with the original sequence number.
     pub fn restore_rtx(&self, ssrc: u32, payload: &mut Vec<u8>) -> Option<(u32, u16)> {
         let (_, media) = self.rtx.iter().find(|(rtx, _)| *rtx == ssrc)?;
@@ -435,12 +602,13 @@ impl Receivers {
             self.sources
                 .iter()
                 .filter(|(_, u, _)| u == user)
-                .min_by_key(|(_, _, source)| std::cmp::Reverse(source.activity.map(|(_, at)| at)))
+                .min_by_key(|(_, _, source)| std::cmp::Reverse(source.active))
                 .map(|(ssrc, _, _)| *ssrc)
         })
     }
     /// Cooldowns start only when a request is issued, independently per source. Idle
-    /// ticks cannot postpone a fresh loss; retries remain capped at one per second.
+    /// ticks cannot postpone a fresh loss; retries remain capped at one per second, and
+    /// at one in eight seconds once nothing seems to be sent at all.
     pub fn take_keyframe_requests(&mut self, now: Instant) -> Vec<u32> {
         let pending: Vec<_> = self.keyframe_requests().collect();
         // A refresh is asked for once; the stall watch asks again while video stays quiet.
@@ -453,13 +621,15 @@ impl Receivers {
                 else {
                     return false;
                 };
+                let interval = PLI_INTERVAL * (1 << source.asked.saturating_sub(PLI_EAGER).min(3));
                 if source
                     .last_pli
-                    .is_some_and(|at| now.saturating_duration_since(at) < PLI_INTERVAL)
+                    .is_some_and(|at| now.saturating_duration_since(at) < interval)
                 {
                     return false;
                 }
                 source.last_pli = Some(now);
+                source.asked += 1;
                 true
             })
             .collect()
@@ -479,6 +649,12 @@ impl Receivers {
     /// The video SSRCs announced for `user`.
     pub fn sources_of(&self, user: u64) -> impl Iterator<Item = u32> + '_ {
         self.sources.iter().filter(move |(_, u, _)| *u == user).map(|(ssrc, _, _)| *ssrc)
+    }
+    /// Everyone with an announced video source.
+    pub fn users(&self) -> Vec<u64> {
+        let mut users: Vec<u64> = self.sources.iter().map(|(_, user, _)| *user).collect();
+        users.dedup();
+        users
     }
     pub fn has_source(&self, ssrc: u32) -> bool {
         self.sources.iter().any(|(known, _, _)| *known == ssrc)
@@ -525,17 +701,6 @@ impl Receivers {
         self.stats.refused += u64::from(refused);
         !refused
     }
-    /// Remember a packet's orientation extension; call before queuing that packet.
-    /// Senders only repeat it on keyframes and changes, so it holds until the next one.
-    pub fn orient(&mut self, ssrc: u32, sequence: u16, rotation: Option<u8>) {
-        let Some(rotation) = rotation else { return };
-        let Some((_, _, source)) = self.sources.iter_mut().find(|(s, _, _)| *s == ssrc) else { return };
-        let newer = |last: u16| sequence.wrapping_sub(last) < 32768;
-        // A repaired packet older than the last change must not undo it.
-        if source.rotation.is_none_or(|(at, _)| newer(at)) || source.activity.is_none_or(|(last, _)| newer(last)) {
-            source.rotation = Some((sequence, rotation));
-        }
-    }
     /// Queue RTP and return the first ready access unit. Call `pop` afterwards: filling
     /// one hole can release several pictures, including later RTP timestamps.
     #[cfg(test)]
@@ -550,6 +715,7 @@ impl Receivers {
         self.push_timed(ssrc, sequence, timestamp, marker, payload)
             .map(|frame| (frame.user, frame.data))
     }
+    #[cfg(test)]
     pub fn push_timed(
         &mut self,
         ssrc: u32,
@@ -558,34 +724,50 @@ impl Receivers {
         marker: bool,
         payload: &[u8],
     ) -> Option<Received> {
-        let Some((_, _, source)) = self.sources.iter_mut().find(|(s, _, _)| *s == ssrc) else {
+        self.receive(crate::crypto::Rtp::video(ssrc, sequence, timestamp, marker, payload))
+    }
+    pub fn receive(&mut self, rtp: crate::crypto::Rtp) -> Option<Received> {
+        let Some((_, _, source)) = self.sources.iter_mut().find(|(s, _, _)| *s == rtp.ssrc) else {
             self.stats.unknown_ssrc += 1;
             return None;
         };
         let now = Instant::now();
-        self.stats.padding_packets += u64::from(payload.is_empty());
-        if source.activity.is_none_or(|(last, _)| {
-            let distance = sequence.wrapping_sub(last);
-            distance != 0 && distance < 32768
-        }) {
-            if payload.is_empty() {
-                // Advance the sequence watermark through long padding runs without
-                // making an otherwise idle media source the recovery target.
-                if let Some((last, _)) = &mut source.activity {
-                    *last = sequence;
-                }
-            } else {
-                source.activity = Some((sequence, now));
+        let codec = if rtp.payload_type == crate::crypto::VP8_PAYLOAD_TYPE {
+            VideoCodec::Vp8
+        } else {
+            VideoCodec::H264
+        };
+        let picture = !rtp.payload.is_empty();
+        self.stats.padding_packets += u64::from(!picture);
+        let recovered = rtp.recovered;
+        let packet = reorder::Packet {
+            sequence: rtp.sequence,
+            timestamp: rtp.timestamp,
+            marker: rtp.marker,
+            rotation: rtp.rotation,
+            codec,
+            payload: rtp.payload,
+        };
+        let taken = source.window.push(packet, recovered, now);
+        match taken {
+            reorder::Taken::Queued => {}
+            reorder::Taken::Ignored => self.stats.ignored += 1,
+            reorder::Taken::Restarted => {
+                self.stats.restarts += 1;
+                source.assembler = Assembler {
+                    lost: true,
+                    ..Assembler::default()
+                };
+                source.vp8_assembler = Vp8Assembler {
+                    lost: true,
+                    ..Vp8Assembler::default()
+                };
             }
         }
-        if source
-            .window
-            .push(sequence, timestamp, marker, payload, now)
-        {
-            source.assembler = Assembler {
-                lost: true,
-                ..Assembler::default()
-            };
+        // Padding keeps no source active: it says nothing about its pictures.
+        if taken != reorder::Taken::Ignored && !recovered && picture {
+            source.active = Some(now);
+            source.asked = 0;
         }
         self.pop_timed_at(now)
     }
@@ -610,34 +792,78 @@ impl Receivers {
             loop {
                 let (packet, expired) = source.window.pop(now);
                 if expired {
-                    source.assembler = Assembler {
-                        lost: true,
-                        ..Assembler::default()
-                    };
+                    if source.codec == VideoCodec::Vp8 {
+                        source.vp8_assembler = Vp8Assembler {
+                            lost: true,
+                            ..Vp8Assembler::default()
+                        };
+                    } else {
+                        source.assembler = Assembler {
+                            lost: true,
+                            ..Assembler::default()
+                        };
+                    }
                 }
                 let Some(packet) = packet else {
                     break;
                 };
-                frame = source.assembler.push(
-                    packet.sequence,
-                    packet.timestamp,
-                    packet.marker,
-                    &packet.payload,
-                );
+                // Senders repeat it on keyframes and changes only: it holds until the next.
+                source.rotation = packet.rotation.unwrap_or(source.rotation);
+                // Another codec from here on, which starts with a keyframe. (Only a packet in
+                // its turn says so: one that comes late is from before.)
+                if packet.codec != source.codec && !packet.payload.is_empty() {
+                    source.codec = packet.codec;
+                    source.assembler = Assembler {
+                        lost: true,
+                        ..Assembler::default()
+                    };
+                    source.vp8_assembler = Vp8Assembler {
+                        lost: true,
+                        ..Vp8Assembler::default()
+                    };
+                }
+                frame = if source.codec == VideoCodec::Vp8 {
+                    source.vp8_assembler.push(
+                        packet.sequence,
+                        packet.timestamp,
+                        packet.marker,
+                        &packet.payload,
+                    )
+                } else {
+                    source.assembler.push(
+                        packet.sequence,
+                        packet.timestamp,
+                        packet.marker,
+                        &packet.payload,
+                    )
+                };
                 if frame.is_some() {
                     break;
                 }
             }
-            let lost = std::mem::take(&mut source.assembler.lost);
-            let timestamp = source.assembler.timestamp;
-            let rotation = source.rotation.map_or(0, |(_, rotation)| rotation);
+            let codec = source.codec;
+            let (lost, timestamp) = if codec == VideoCodec::Vp8 {
+                (
+                    std::mem::take(&mut source.vp8_assembler.lost),
+                    source.vp8_assembler.timestamp,
+                )
+            } else {
+                (
+                    std::mem::take(&mut source.assembler.lost),
+                    source.assembler.timestamp,
+                )
+            };
+            let rotation = source.rotation;
+            let frozen = source.window.held_back(now) >= FROZEN;
             self.stats.repaired += std::mem::take(&mut source.window.repaired);
             self.stats.lost_packets += std::mem::take(&mut source.window.expired_packets);
-            self.stats.late_repairs += std::mem::take(&mut source.window.late_packets);
             self.stats.incomplete += u64::from(lost);
             self.stats.complete += u64::from(frame.is_some());
             if lost {
                 self.require_keyframe(user);
+            }
+            if frozen && !self.refresh.contains(&user) {
+                self.refresh.push(user);
             }
             if let Some(frame) = frame {
                 return Some(Received {
@@ -645,33 +871,59 @@ impl Receivers {
                     source: ssrc,
                     timestamp,
                     rotation,
+                    codec,
                     data: frame,
                 });
             }
         }
         None
     }
-    /// Only request repair for announced RTX pairs. Source removal drops all pending
-    /// packets and feedback; source ownership changes cannot inherit another user's holes.
+    /// How long the media server takes to answer, as last measured.
+    pub fn set_round_trip(&mut self, round_trip: Duration) {
+        self.round_trip = round_trip.clamp(Duration::from_millis(20), Duration::from_millis(500));
+    }
+    /// Requests for missing packets. Source removal drops all pending packets and feedback;
+    /// source ownership changes cannot inherit another user's holes.
     pub fn nacks(&mut self, sender: u32, now: Instant) -> Vec<([u8; 8], Vec<u8>)> {
+        // The media server's timers and RustCord's own add to the round trip.
+        let retry = self.round_trip + Duration::from_millis(20);
         self.sources
             .iter_mut()
-            .filter_map(|(ssrc, _, source)| {
-                self.rtx
-                    .iter()
-                    .any(|(_, media)| media == ssrc)
-                    .then(|| source.window.nack(sender, *ssrc, now))
-                    .flatten()
-            })
+            .filter_map(|(ssrc, _, source)| source.window.nack(sender, *ssrc, retry, now))
             .collect()
+    }
+    /// Whether part of a picture is waiting for the rest of it.
+    pub fn unfinished(&self) -> bool {
+        self.sources
+            .iter()
+            .any(|(_, _, source)| !source.assembler.frame.is_empty() || !source.window.held_back(Instant::now()).is_zero())
+    }
+    /// Whether a picture is coming in with nothing missing from it so far.
+    pub fn arriving(&self) -> bool {
+        self.sources.iter().any(|(_, _, source)| {
+            let picture = &source.assembler;
+            !picture.frame.is_empty() && !picture.broken && source.window.held_back(Instant::now()).is_zero()
+        })
+    }
+    /// Start over with every source, as closing and opening the stream again would. Nothing
+    /// known needs this; it ends a freeze whose cause isn't known.
+    pub fn start_over(&mut self) {
+        for (_, _, source) in &mut self.sources {
+            *source = Source {
+                rotation: source.rotation,
+                ..Source::default()
+            };
+        }
+        self.require_all_keyframes();
     }
 }
 
 /// Decoder thread: cleartext access units in, bounded RGBA frames out through `sink`.
 /// Dropping the returned queue ends the thread and releases every decoder.
 pub(crate) fn spawn_decoder(sink: VideoSink) -> Result<(DecoderQueue, Lost), &'static str> {
-    // Keep short bursts, but recover from a fresh keyframe instead of replaying stale video.
-    let (send, receive) = sync_channel(16);
+    // Room for the pictures that waited for a late packet. (A decoder that can't keep up
+    // skips to a fresh keyframe instead, see `FAR_BEHIND`.)
+    let (send, receive) = sync_channel(QUEUE_PICTURES);
     let lost: Lost = Arc::new(Mutex::new(Vec::new()));
     let report = lost.clone();
     let counters = Arc::new(DecoderCounters::default());
@@ -951,6 +1203,7 @@ enum Tier {
     /// Media Foundation without a GPU device (Windows).
     MediaFoundation,
     OpenH264,
+    Vp8,
 }
 impl Tier {
     /// Where a new decoder starts: on the GPU unless Video Hardware Acceleration is off.
@@ -967,7 +1220,7 @@ impl Tier {
         match self {
             Self::Hardware => Some(Self::MediaFoundation),
             Self::MediaFoundation => Some(Self::OpenH264),
-            Self::OpenH264 => None,
+            Self::OpenH264 | Self::Vp8 => None,
         }
     }
 }
@@ -977,6 +1230,7 @@ enum Backend {
     #[cfg(target_os = "windows")]
     MediaFoundation(crate::video_decode_windows::Decoder),
     OpenH264(openh264::decoder::Decoder),
+    Vp8(vp8_decoder::Decoder),
 }
 impl Backend {
     fn new(tier: Tier) -> Result<Self, &'static str> {
@@ -991,6 +1245,7 @@ impl Backend {
             Tier::OpenH264 => openh264::decoder::Decoder::new()
                 .map(Self::OpenH264)
                 .map_err(|_| "OpenH264 decoder is unavailable"),
+            Tier::Vp8 => Ok(Self::Vp8(vp8_decoder::Decoder::new())),
         }
     }
     fn engine(&self) -> Engine {
@@ -1002,6 +1257,7 @@ impl Backend {
             #[cfg(target_os = "windows")]
             Self::MediaFoundation(_) => Engine::MediaFoundation,
             Self::OpenH264(_) => Engine::OpenH264,
+            Self::Vp8(_) => Engine::Vp8,
         }
     }
     /// Decode one access unit, handing each released picture to `deliver`.
@@ -1038,6 +1294,28 @@ impl Backend {
                     Err(_) => Err("OpenH264 could not decode the picture"),
                 }
             }
+            Self::Vp8(decoder) => {
+                const FAILED: &str = "The VP8 decoder could not decode the picture";
+                let decode = || match decoder.decode(data) {
+                    Ok(Some(picture)) => deliver(&Planes {
+                        width: picture.width as usize,
+                        height: picture.height as usize,
+                        y: picture.y,
+                        y_stride: picture.y_stride,
+                        chroma: Chroma::Planar {
+                            u: picture.u,
+                            v: picture.v,
+                            u_stride: picture.uv_stride,
+                            v_stride: picture.uv_stride,
+                        },
+                    }),
+                    Ok(None) => Ok(()),
+                    Err(_) => Err(FAILED),
+                };
+                // The picture comes from somebody else: whatever it does to the decoder (which
+                // is replaced after an error) mustn't end this thread.
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)).unwrap_or(Err(FAILED))
+            }
         }
     }
 }
@@ -1070,6 +1348,51 @@ fn decode_frame(
     deliver: &mut dyn FnMut(&Planes<'_>) -> Result<(), &'static str>,
 ) -> Result<Option<Engine>, ()> {
     let user = frame.user;
+    if frame.codec == VideoCodec::Vp8 {
+        if decoders
+            .get(&user)
+            .is_some_and(|decoding| decoding.tier != Tier::Vp8)
+        {
+            decoders.remove(&user);
+        }
+        if !decoders.contains_key(&user) {
+            if decoders.len() >= MAX_DECODERS {
+                return Ok(None);
+            }
+            decoders.insert(
+                user,
+                Decoding {
+                    backend: Backend::new(Tier::Vp8).map_err(|_| ())?,
+                    tier: Tier::Vp8,
+                    decoded: false,
+                    silent: 0,
+                },
+            );
+        }
+        let decoding = decoders.get_mut(&user).expect("VP8 decoder inserted");
+        let mut pictures = 0;
+        let result = decoding
+            .backend
+            .decode(&frame.data, frame.keyframe, &mut |planes| {
+                pictures += 1;
+                deliver(planes)
+            });
+        if result.is_ok() {
+            if pictures > 0 {
+                decoding.decoded = true;
+            }
+            return Ok(Some(decoding.backend.engine()));
+        }
+        counters.errors.fetch_add(1, Ordering::Relaxed);
+        decoders.remove(&user);
+        return Err(());
+    }
+    if decoders
+        .get(&user)
+        .is_some_and(|decoding| decoding.tier == Tier::Vp8)
+    {
+        decoders.remove(&user);
+    }
     let now = Instant::now();
     if frame.keyframe
         && tiers
@@ -1237,6 +1560,10 @@ fn decode_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::Rtp;
+
+    /// Longer than a picture waits for its missing packets.
+    const GIVEN_UP: Duration = Duration::from_millis(1501);
 
     #[test]
     #[cfg(target_os = "windows")]
@@ -1426,7 +1753,7 @@ mod tests {
                 assert!(!receivers.awaiting());
                 assert!(
                     receivers
-                        .pop_at(Instant::now() + Duration::from_millis(121))
+                        .pop_at(Instant::now() + GIVEN_UP)
                         .is_some()
                 );
             }
@@ -1447,7 +1774,7 @@ mod tests {
         assert!(receivers.push(700, 3, 1800, true, &[0x41, 1]).is_none());
         assert!(
             receivers
-                .pop_at(Instant::now() + Duration::from_millis(121))
+                .pop_at(Instant::now() + GIVEN_UP)
                 .is_some()
         );
         let stats = receivers.take_stats();
@@ -1456,6 +1783,34 @@ mod tests {
             (1, 1, 2)
         );
         assert!(receivers.awaiting());
+    }
+
+    /// What froze streams from phones: once in a while one packet carries a number that is
+    /// hundreds ahead. It is no picture, and the ones after it go on as before.
+    #[test]
+    fn a_phones_stray_packet_number_costs_no_picture() {
+        let mut receivers = Receivers::default();
+        receivers.announce(7, 700).unwrap();
+        receivers.assume_rtx(700);
+        assert!(receivers.push(700, 65_000, 900, true, &[0x65, 1]).is_some());
+        assert!(receivers.accept(7, true));
+        let mut sequence = 65_000u16;
+        for picture in 1..2_000u32 {
+            let timestamp = 900 + picture * 3_000;
+            for (marker, payload) in [(false, [0x61, 0x80]), (true, [0x41, 2])] {
+                sequence = sequence.wrapping_add(1);
+                let done = receivers.push(700, sequence, timestamp, marker, &payload);
+                assert_eq!(done.is_some(), marker, "picture {picture}");
+            }
+            assert!(receivers.accept(7, false), "picture {picture}");
+            if picture % 90 == 0 {
+                assert!(receivers.push(700, sequence.wrapping_add(738), timestamp, false, &[0x41, 9]).is_none());
+                assert!(receivers.nacks(1, Instant::now() + Duration::from_millis(100)).is_empty());
+            }
+        }
+        assert!(receivers.keyframe_requests().next().is_none() && !receivers.awaiting());
+        let stats = receivers.take_stats();
+        assert_eq!((stats.complete, stats.incomplete, stats.lost_packets, stats.ignored), (2_000, 0, 0, 22));
     }
 
     #[test]
@@ -1477,10 +1832,9 @@ mod tests {
         assert_eq!(requests[0].1, [0, 0, 2, 188, 0, 3, 0, 0]);
         let mut rtx = vec![0, 3, 0x7c, 0x41, 3];
         let (ssrc, sequence) = receivers.restore_rtx(701, &mut rtx).unwrap();
-        assert_eq!(
-            receivers.push(ssrc, sequence, 1800, true, &rtx),
-            Some((7, vec![0, 0, 0, 1, 0x61, 2, 3]))
-        );
+        let mut rtp = Rtp::video(ssrc, sequence, 1800, true, &rtx);
+        rtp.recovered = true;
+        assert_eq!(receivers.receive(rtp).unwrap().data, [0, 0, 0, 1, 0x61, 2, 3]);
         assert!(receivers.accept(7, false));
         assert_eq!(receivers.pop(), Some((7, vec![0, 0, 0, 1, 0x41, 4])));
         assert!(receivers.accept(7, false));
@@ -1571,7 +1925,7 @@ mod tests {
         assert!(receivers.push(700, 2, 2700, true, &[0x41, 3]).is_none());
         assert!(
             receivers
-                .pop_at(Instant::now() + Duration::from_millis(121))
+                .pop_at(Instant::now() + GIVEN_UP)
                 .is_some()
         );
         assert!(!receivers.accept(7, false));
@@ -1708,6 +2062,7 @@ mod tests {
                         data: data.clone(),
                         keyframe: true,
                         rotation: 0,
+                        codec: VideoCodec::H264,
                     },
                 )
                 .unwrap()
@@ -1733,6 +2088,7 @@ mod tests {
                     data: vec![0, 0, 0, 1, 0x65, 1, 2, 3],
                     keyframe: true,
                     rotation: 0,
+                    codec: VideoCodec::H264,
                 },
             )
             .unwrap()
@@ -1759,19 +2115,24 @@ mod tests {
         receivers.announce(7, 700).unwrap();
         receivers.announce(8, 800).unwrap();
         let mut send = |ssrc, sequence: u16, rotation| {
-            receivers.orient(ssrc, sequence, rotation);
-            receivers.push_timed(ssrc, sequence, u32::from(sequence), true, &[0x65, 1]).unwrap().rotation
+            let mut rtp = Rtp::video(ssrc, sequence, u32::from(sequence), true, &[0x65, 1]);
+            rtp.rotation = rotation;
+            receivers.receive(rtp).map(|picture| picture.rotation)
         };
-        assert_eq!(send(700, 1, None), 0);
-        assert_eq!(send(700, 2, Some(1)), 1);
+        assert_eq!(send(700, 1, None), Some(0));
+        assert_eq!(send(700, 2, Some(1)), Some(1));
         // Packets without the extension keep it, and it is one source's alone.
-        assert_eq!(send(700, 3, None), 1);
-        assert_eq!(send(800, 1, None), 0);
-        assert_eq!(send(700, 4, Some(0)), 0);
-        // A late packet from before the last change does not undo it.
-        receivers.orient(700, 2, Some(1));
-        receivers.orient(700, 5, None);
-        assert_eq!(receivers.push_timed(700, 5, 5, true, &[0x65, 1]).unwrap().rotation, 0);
+        assert_eq!(send(700, 3, None), Some(1));
+        assert_eq!(send(800, 1, None), Some(0));
+        // Pictures are turned in their order, whichever way their packets came.
+        assert_eq!(send(700, 5, Some(0)), None);
+        assert_eq!(send(700, 4, Some(2)), Some(2));
+        assert_eq!(receivers.pop_timed().unwrap().rotation, 0);
+        // A late duplicate from before the last change does not undo it.
+        let mut late = Rtp::video(700, 2, 2, true, &[0x65, 1]);
+        late.rotation = Some(1);
+        assert!(receivers.receive(late).is_none());
+        assert_eq!(receivers.push_timed(700, 6, 6, true, &[0x65, 1]).unwrap().rotation, 0);
     }
 
     #[test]
@@ -1783,7 +2144,7 @@ mod tests {
             // Windows' decoder can hand a picture over late, with the next one: the same one is
             // sent again until it shows, as often as a decoder may stay silent.
             for _ in 0..SILENT_LIMIT {
-                assert!(offer(&queue, Encoded { user: 1, data: data.clone(), keyframe: true, rotation }).unwrap());
+                assert!(offer(&queue, Encoded { user: 1, data: data.clone(), keyframe: true, rotation, codec: VideoCodec::H264 }).unwrap());
                 sync(&queue);
                 if sink.latest().is_some_and(|frame| (frame.width, frame.height) == size) {
                     break;
@@ -1793,6 +2154,167 @@ mod tests {
             assert_eq!((frame.width, frame.height), size, "{rotation} quarter turns");
             assert_eq!(frame.bytes.len(), 96 * 64 * 4);
         }
+    }
+
+    /// Six pictures of 64 by 48, a moving test pattern that libvpx encoded.
+    fn vp8_pattern() -> Vec<&'static [u8]> {
+        let file = vp8_decoder::ivf::IvfReader::new(include_bytes!("../testdata/pattern.vp8.ivf")).unwrap();
+        file.map(|frame| frame.unwrap().data).collect()
+    }
+
+    /// A VP8 picture in packets of up to `size` bytes, described as Chrome does: with the
+    /// picture's number in two bytes, and the one of its base layer.
+    fn vp8_packets(sequence: u16, picture: u16, data: &[u8], size: usize) -> Vec<Rtp> {
+        let last = data.len().div_ceil(size) - 1;
+        let packet = |(at, part): (usize, &[u8])| {
+            let number = (0x8000 | picture).to_be_bytes();
+            let described = [&[if at == 0 { 0x90 } else { 0x80 }, 0xc0, number[0], number[1], 7], part].concat();
+            let mut rtp = Rtp::video(700, sequence.wrapping_add(at as u16), u32::from(picture) * 3000, at == last, &described);
+            rtp.payload_type = crate::crypto::VP8_PAYLOAD_TYPE;
+            rtp
+        };
+        data.chunks(size).enumerate().map(packet).collect()
+    }
+
+    #[test]
+    fn vp8_descriptors_of_any_length_are_taken_off() {
+        for (packet, expected) in [
+            (&[0x10, 1, 2][..], Some((true, &[1, 2][..]))),
+            // A later part of the picture, or of another partition.
+            (&[0x00, 1], Some((false, &[1]))),
+            (&[0x11, 1], Some((false, &[1]))),
+            // The picture's number in one byte or two, the base layer's, the temporal layer's.
+            (&[0x90, 0x80, 0x05, 1], Some((true, &[1]))),
+            (&[0x90, 0x80, 0x85, 6, 1], Some((true, &[1]))),
+            (&[0x90, 0xf0, 0x85, 6, 7, 8, 1], Some((true, &[1]))),
+            (&[0x90, 0x10, 8, 1], Some((true, &[1]))),
+            (&[0x90, 0x00, 1], Some((true, &[1]))),
+            // Cut short.
+            (&[], None),
+            (&[0x90], None),
+            (&[0x90, 0x80], None),
+            (&[0x90, 0x80, 0x85], None),
+            (&[0x90, 0xf0, 0x85, 6, 7], None),
+        ] {
+            assert_eq!(strip_vp8_descriptor(packet), expected, "{packet:x?}");
+        }
+    }
+
+    #[test]
+    fn a_vp8_picture_is_whole_or_not_shown() {
+        let pictures = vp8_pattern();
+        let mut assembler = Vp8Assembler::default();
+        let mut push = |packets: &[Rtp]| {
+            let of = |rtp: &Rtp| assembler.push(rtp.sequence, rtp.timestamp, rtp.marker, &rtp.payload);
+            let whole: Vec<_> = packets.iter().filter_map(of).collect();
+            (whole, std::mem::take(&mut assembler.lost))
+        };
+        let first = vp8_packets(65534, 1, pictures[0], 300);
+        assert_eq!(first.len(), 4);
+        assert_eq!(push(&first), (vec![pictures[0].to_vec()], false));
+        assert_eq!(push(&vp8_packets(2, 2, pictures[1], 100)), (vec![pictures[1].to_vec()], false));
+        // A packet of it is missing, whichever it is. (That the last one is, only the next
+        // picture tells.)
+        for missing in 0..3 {
+            let at = 5 + 3 * missing as u16;
+            let mut packets = vp8_packets(at, 3 + missing as u16, pictures[2], 100);
+            assert_eq!(packets.len(), 3);
+            packets.remove(missing);
+            assert_eq!(push(&packets), (vec![], missing < 2), "{missing}");
+        }
+        // The next one is whole: what was lost before it isn't its. (That something was lost
+        // is known, so that only a keyframe is taken.)
+        assert_eq!(push(&vp8_packets(20, 9, pictures[0], 300)), (vec![pictures[0].to_vec()], true));
+        assert_eq!(push(&vp8_packets(24, 10, pictures[1], 300)), (vec![pictures[1].to_vec()], false));
+    }
+
+    #[test]
+    fn a_stream_goes_over_to_another_codec_in_its_turn() {
+        let mut receivers = Receivers::default();
+        receivers.announce(7, 700).unwrap();
+        let picture = vp8_pattern()[0];
+        let mut packets = vp8_packets(1, 1, picture, 300);
+        let late = packets.pop().unwrap();
+        let next = late.sequence + 1;
+        for rtp in packets {
+            assert!(receivers.receive(rtp).is_none());
+        }
+        // The first picture in H.264 overtakes the end of the last one in VP8.
+        assert!(receivers.push_timed(700, next, 9000, true, &[0x65, 1]).is_none());
+        let last = receivers.receive(late).unwrap();
+        assert_eq!((last.codec, last.data.as_slice()), (VideoCodec::Vp8, picture));
+        assert_eq!(receivers.pop_timed().map(|first| first.codec), Some(VideoCodec::H264));
+        // And back.
+        for rtp in vp8_packets(next + 1, 2, picture, 5000) {
+            assert_eq!(receivers.receive(rtp).map(|first| first.codec), Some(VideoCodec::Vp8));
+        }
+    }
+
+    #[test]
+    fn a_vp8_stream_is_shown_as_it_was_encoded() {
+        let mut decoder = Backend::new(Tier::Vp8).unwrap();
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        let mut add = |rows: &[u8], stride: usize, width: usize, height: usize| {
+            for byte in rows.chunks(stride).take(height).flat_map(|row| &row[..width]) {
+                hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3);
+            }
+        };
+        for picture in vp8_pattern() {
+            decoder
+                .decode(picture, false, &mut |planes| {
+                    planes.validate()?;
+                    assert_eq!((planes.width, planes.height), (64, 48));
+                    let Chroma::Planar { u, v, u_stride, v_stride } = planes.chroma else { unreachable!() };
+                    add(planes.y, planes.y_stride, 64, 48);
+                    add(u, u_stride, 32, 24);
+                    add(v, v_stride, 32, 24);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        // (The same as ffmpeg makes of them.)
+        assert_eq!(hash, 0xbe3d_2145_a928_9a61);
+
+        // From its packets to the picture on the screen; what is damaged only costs itself.
+        let sink = Output::new(|| {});
+        let (queue, lost) = spawn_decoder(sink.clone()).unwrap();
+        let mut receivers = Receivers::default();
+        receivers.announce(7, 700).unwrap();
+        let mut sequence = 1;
+        for (number, picture) in (1..).zip(vp8_pattern()) {
+            for rtp in vp8_packets(sequence, number, picture, 400) {
+                sequence += 1;
+                let Some(received) = receivers.receive(rtp) else { continue };
+                assert_eq!((received.codec, received.data.as_slice()), (VideoCodec::Vp8, picture));
+                let keyframe = number == 1;
+                assert!(offer(&queue, Encoded { user: 7, data: received.data, keyframe, rotation: 0, codec: received.codec }).unwrap());
+                sync(&queue);
+            }
+        }
+        let frame = sink.latest().unwrap();
+        assert_eq!((frame.width, frame.height, frame.seq), (64, 48, 6));
+        let stats = sink.stats.snapshot();
+        assert_eq!((stats.codec, stats.width, stats.height), ("VP8", 64, 48));
+        let send = |data: Vec<u8>, keyframe| {
+            assert!(offer(&queue, Encoded { user: 7, data, keyframe, rotation: 0, codec: VideoCodec::Vp8 }).unwrap());
+            sync(&queue);
+        };
+        send(vec![0x11; 40], false);
+        assert_eq!(*lost.lock().unwrap(), [7]);
+        send(vp8_pattern()[1].to_vec(), false);
+        assert_eq!(sink.latest().unwrap().seq, 6);
+        send(vp8_pattern()[0].to_vec(), true);
+        assert_eq!(sink.latest().unwrap().seq, 7);
+        // The same streamer goes on in H.264.
+        for _ in 0..SILENT_LIMIT {
+            assert!(offer(&queue, Encoded { user: 7, data: keyframe(96, 64), keyframe: true, rotation: 0, codec: VideoCodec::H264 }).unwrap());
+            sync(&queue);
+            if sink.latest().unwrap().width == 96 {
+                break;
+            }
+        }
+        assert_eq!(sink.latest().unwrap().width, 96);
+        assert_eq!(sink.stats.snapshot().codec, "H264");
     }
 
     #[test]
@@ -1844,6 +2366,7 @@ mod tests {
                         data: data.clone(),
                         keyframe: is_keyframe(data),
                         rotation: 0,
+                        codec: VideoCodec::H264,
                     },
                     permit,
                     Instant::now() - waited,

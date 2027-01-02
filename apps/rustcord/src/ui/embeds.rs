@@ -17,7 +17,7 @@ use super::gif_star::StarGif;
 use super::sensitive::Cover;
 use crate::app::RustCord;
 use crate::style::{bold_font, icon, icon_font, overlay};
-use discord::model::{Component, Embed, EmbedMedia, Id, Message, ReactionEmoji, SelectOption};
+use discord::model::{Component, Embed, EmbedMedia, Id, MediaItem, Message, ReactionEmoji, SelectOption, UnfurledMedia};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Frame, Margin, Rect, Response, RichText, Rounding, Sense, Stroke, Ui, Vec2};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -33,14 +33,149 @@ fn card_cap(wide: bool, cap: f32) -> f32 {
 fn card_min_width(wide: bool, floor: f32, col_w: f32, wrapped: bool) -> f32 {
     if wide || wrapped { col_w } else { floor.min(col_w) }
 }
-const BRAND: Color32 = Color32::from_rgb(0x58, 0x65, 0xf2);
 /// `revealed` keys for spoilered embeds: this + the embed's index.
 pub(super) const SPOILER_KEY: usize = 1_000_000;
+/// `revealed` keys for spoilered Components V2 media (below `sensitive::KEY`).
+const COMPONENT_SPOILER_KEY: usize = 2_000_000;
+
+/// The kind of component that folds sections away under their titles.
+const COLLAPSIBLE: u8 = 24;
+/// The kind that is a "…" with more buttons in its menu.
+const OVERFLOW_MENU: u8 = 25;
 /// The external-link glyph (Discord's "open in browser" on players).
 const EXTERNAL: &str = "\u{E8A7}";
 
 fn media_url(m: &EmbedMedia) -> String {
     m.proxy_url.clone().filter(|u| !u.is_empty()).unwrap_or_else(|| m.url.clone())
+}
+
+/// Whether `url` is served through Discord's media proxy, which supports
+/// `format=webp`, `width=`, and `height=` parameters.
+pub(super) fn is_discord_proxy(url: &str) -> bool {
+    url.starts_with("https://media.discordapp.net/") || (url.starts_with("https://images-ext-") && url.contains(".discordapp.net/"))
+}
+
+/// Append `params` to `url`'s query string, preserving any `#fragment` and
+/// avoiding `&&` when a signed Discord URL ends with `&`.
+pub(super) fn append_query(url: &str, params: &str) -> String {
+    let (base, frag) = match url.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (url, None),
+    };
+    let sep = if base.ends_with('?') || base.ends_with('&') {
+        ""
+    } else if base.contains('?') {
+        "&"
+    } else {
+        "?"
+    };
+    match frag {
+        Some(f) => format!("{base}{sep}{params}#{f}"),
+        None => format!("{base}{sep}{params}"),
+    }
+}
+
+/// The value of query parameter `name` in `url`'s own query string (not inside
+/// an `/external/...` proxy path).
+fn query_param<'a>(url: &'a str, name: &str) -> Option<&'a str> {
+    let (_, rest) = url.split_once('?')?;
+    let query = rest.split('#').next().unwrap_or(rest);
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == name).then_some(v)
+    })
+}
+
+fn is_gif_media(url: &str, content_type: Option<&str>) -> bool {
+    if let Some(ct) = content_type {
+        let mime = ct.split(';').next().unwrap_or(ct).trim().to_ascii_lowercase();
+        if mime == "image/gif" {
+            return true;
+        }
+    }
+    url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase().ends_with(".gif")
+}
+
+/// Whether this picture is in a format RustCord's `image` decoders don't read
+/// (AVIF, HEIC, BMP, TIFF, ICO, JXL…) and should ask Discord's media proxy for
+/// `format=webp`. Animated pictures and GIFs are never converted.
+pub(super) fn needs_webp(name_or_url: &str, content_type: Option<&str>, animated: bool) -> bool {
+    if animated || is_gif_media(name_or_url, content_type) || query_param(name_or_url, "format").is_some() {
+        return false;
+    }
+    if let Some(ct) = content_type {
+        let mime = ct.split(';').next().unwrap_or(ct).trim().to_ascii_lowercase();
+        if mime.starts_with("image/") {
+            return !matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/svg+xml");
+        }
+    }
+    let path = name_or_url.split(['?', '#']).next().unwrap_or(name_or_url).to_ascii_lowercase();
+    if path.ends_with(".svg") {
+        return false;
+    }
+    if [".avif", ".heic", ".heif", ".bmp", ".tif", ".tiff", ".ico", ".jxl"].iter().any(|ext| path.ends_with(ext)) {
+        return true;
+    }
+    path.contains("/external/")
+        && ["format%3davif", "fm%3davif", "format%3dheic", "format%3dheif", "format%3djxl"].iter().any(|p| path.contains(p))
+}
+
+/// A full-size picture URL safe for RustCord's image decoders: asks Discord's
+/// media proxy for WebP when the source format isn't natively decoded.
+fn media_view_url(url: &str, content_type: Option<&str>, animated: bool) -> String {
+    if is_discord_proxy(url) && needs_webp(url, content_type, animated) {
+        append_query(url, "format=webp")
+    } else {
+        url.to_string()
+    }
+}
+
+/// A still WebP poster frame for a Components V2 video, sized for `w` × `h`
+/// logical points at `ppp`. Returns `None` if Discord didn't proxy the video
+/// (so the image loader never tries to fetch a raw `.mp4`).
+fn video_poster_url(media: &UnfurledMedia, ppp: f32, w: f32, h: f32) -> Option<String> {
+    let proxy = media.proxy_url.as_deref().filter(|p| is_discord_proxy(p))?;
+    let (mut pw, mut ph) = ((w * ppp).ceil().max(1.0) as u32, (h * ppp).ceil().max(1.0) as u32);
+    if let (Some(nw), Some(nh)) = (media.width, media.height) {
+        if nw > 0 && nh > 0 {
+            pw = pw.min(nw);
+            ph = ph.min(nh);
+        }
+    }
+    let has_format = query_param(proxy, "format").is_some();
+    let has_width = query_param(proxy, "width").is_some();
+    Some(match (has_format, has_width) {
+        (true, true) => proxy.to_string(),
+        (true, false) => append_query(proxy, &format!("width={pw}&height={ph}")),
+        (false, true) => append_query(proxy, "format=webp"),
+        (false, false) => append_query(proxy, &format!("format=webp&width={pw}&height={ph}")),
+    })
+}
+
+/// Fitted player box size for a single video in a Components V2 `MediaGallery`.
+fn gallery_video_size(width: Option<u32>, height: Option<u32>, max_w: f32) -> Vec2 {
+    let (iw, ih) = fit(width.unwrap_or(520) as f32, height.unwrap_or(300) as f32, max_w, 350.0);
+    vec2(iw.max(150.0).min(max_w), ih.max(144.0))
+}
+
+/// Deterministic slot under `COMPONENT_SPOILER_KEY` for a component media URL.
+fn component_media_slot(url: &str) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut h);
+    (h.finish() as usize) % 1_000_000
+}
+
+fn unfurled_as_embed_media(media: &UnfurledMedia) -> EmbedMedia {
+    EmbedMedia {
+        url: media.url.clone(),
+        proxy_url: media.proxy_url.clone(),
+        width: media.width,
+        height: media.height,
+        placeholder: media.placeholder.clone(),
+        // (A component's media has flags of its own: 1 for one that moves.)
+        flags: if media.flags & 1 != 0 { super::gif_star::ANIMATED } else { 0 },
+    }
 }
 
 /// The picture's address for showing it `w` × `h` points big: Discord's
@@ -51,15 +186,21 @@ fn media_url(m: &EmbedMedia) -> String {
 /// GIFs keep their own file (so they play), as does anything not on the proxy.
 /// Other moving pictures (a WebP) come moving from it ([`media_moving`]).
 pub(super) fn media_sized(ui: &Ui, m: &EmbedMedia, w: f32, h: f32) -> String {
-    media_sized_at(ui.ctx().pixels_per_point(), m, w, h)
+    media_sized_with_type(ui, m, None, w, h)
+}
+
+fn media_sized_with_type(ui: &Ui, m: &EmbedMedia, content_type: Option<&str>, w: f32, h: f32) -> String {
+    media_sized_with_type_at(ui.ctx().pixels_per_point(), m, content_type, w, h)
 }
 
 /// [`media_sized`] at `ppp` pixels per point.
 fn media_sized_at(ppp: f32, m: &EmbedMedia, w: f32, h: f32) -> String {
-    let url = media_moving(m);
-    let path = url.split(['?', '#']).next().unwrap_or(&url).to_ascii_lowercase();
-    let proxied = url.starts_with("https://media.discordapp.net/") || (url.starts_with("https://images-ext-") && url.contains(".discordapp.net/"));
-    if !proxied || path.ends_with(".gif") || url.contains("width=") {
+    media_sized_with_type_at(ppp, m, None, w, h)
+}
+
+fn media_sized_with_type_at(ppp: f32, m: &EmbedMedia, content_type: Option<&str>, w: f32, h: f32) -> String {
+    let url = media_view(m, content_type);
+    if !is_discord_proxy(&url) || is_gif_media(&url, content_type) || query_param(&url, "width").is_some() {
         return url;
     }
     let (pw, ph) = ((w * ppp).ceil().max(1.0) as u32, (h * ppp).ceil().max(1.0) as u32);
@@ -67,12 +208,18 @@ fn media_sized_at(ppp: f32, m: &EmbedMedia, w: f32, h: f32) -> String {
     if m.width.is_some_and(|nw| nw <= pw) && m.height.is_some_and(|nh| nh <= ph) {
         return url;
     }
-    format!("{url}{}width={pw}&height={ph}", if url.contains('?') { '&' } else { '?' })
+    append_query(&url, &format!("width={pw}&height={ph}"))
 }
 
 /// The picture's address, of all its frames when Discord found it to move.
 fn media_moving(m: &EmbedMedia) -> String {
     super::gif_star::proxied_src(&media_url(m), m.flags & super::gif_star::ANIMATED != 0)
+}
+
+/// The picture's address in its full size, in a format RustCord reads: for the
+/// viewer, and for copying and saving it.
+fn media_view(m: &EmbedMedia, content_type: Option<&str>) -> String {
+    media_view_url(&media_moving(m), content_type, m.flags & super::gif_star::ANIMATED != 0)
 }
 
 fn dims(m: &EmbedMedia, default: (f32, f32)) -> (f32, f32) {
@@ -85,7 +232,7 @@ fn valid(m: &&EmbedMedia) -> bool {
 }
 
 /// Image URL for a component / reaction emoji.
-fn emoji_url(e: &ReactionEmoji) -> Option<String> {
+pub(super) fn emoji_url(e: &ReactionEmoji) -> Option<String> {
     match (e.id, e.name.as_deref()) {
         (Some(id), _) => Some(super::emoji_img(id, e.animated, 48)),
         (None, Some(n)) if !n.is_empty() => Some(crate::emoji::twemoji_url(n)),
@@ -129,7 +276,7 @@ impl<'a> Parts<'a> {
         if let Some(v) = e.video.as_ref() {
             let proxy = v.proxy_url.as_deref().filter(|p| !p.is_empty());
             if let (None, Some(p), true) = (&poster, proxy, valid(&v)) {
-                poster = Some(format!("{p}{}format=webp", if p.contains('?') { '&' } else { '?' }));
+                poster = Some(append_query(p, "format=webp"));
             }
             let sketchfab = e.provider.as_ref().is_some_and(|p| p.name.to_ascii_lowercase().contains("sketchfab")) || v.url.starts_with("https://sketchfab.com");
             if poster.is_some() && valid(&v) && !sketchfab && (proxy.is_some() || v.url.starts_with("https:")) {
@@ -294,7 +441,7 @@ pub(super) fn spoiler_tag(ui: &Ui, rect: Rect, hovered: bool) {
 /// proxy, stretched (so no full-size download before it is revealed).
 pub(super) fn blurred(url: &str) -> String {
     let base = url.split('#').next().unwrap_or(url);
-    format!("{base}{}format=webp&width=24&height=24", if base.contains('?') { '&' } else { '?' })
+    append_query(base, "format=webp&width=24&height=24")
 }
 
 /// Where an embed card's colour bar (or a component container's accent bar)
@@ -322,13 +469,13 @@ impl RustCord {
     /// All of a message's embeds, below its text.
     pub(super) fn embeds_ui(&self, ui: &mut Ui, m: &Message, actions: &mut Vec<UiAction>) {
         let cards = self.discord_setting("render_embeds", true);
-        let (me, guild) = (self.store.me_id(), m.guild_id.or_else(|| self.store.channels.get(&m.channel_id).and_then(|c| c.guild_id)));
+        let me = self.store.me_id();
         // Discord: embeds come off your own messages, and with Manage
         // Messages anyone's; never Clyde's, an ephemeral one's, or a message
         // that would be left with nothing (no text, stickers, components,
         // forward or poll).
         let keeps_something = !m.content.is_empty() || !m.sticker_items.is_empty() || !m.components.is_empty() || !m.message_snapshots.is_empty() || m.poll.is_some();
-        let can_suppress = (me == Some(m.author.id) || guild.is_some_and(|g| self.store.has_perm(g, 1 << 13))) && m.author.id != discord::model::CLYDE && m.flags & 64 == 0 && keeps_something && !m.meta.snapshot;
+        let can_suppress = (me == Some(m.author.id) || self.store.allowed_in(m.channel_id, 1 << 13)) && m.author.id != discord::model::CLYDE && m.flags & 64 == 0 && keeps_something && !m.meta.snapshot;
         // Discord's accessories box: 2 px above its first item, 4 px between
         // items, 2 px below the last.
         let mut shown = 0usize;
@@ -493,8 +640,13 @@ impl RustCord {
             let video = e.video_url().filter(|_| crate::video::clips_play());
             let (rect, r) = ui.allocate_exact_size(vec2(w, h), Sense::click());
             if !super::vencord_extras::cover_blurred(ui, rect, 8.0, media.placeholder.as_deref()) {
-                let url = match video.as_deref() {
-                    Some(v) if !crate::video::failed(v) => crate::video::current_frame(ui.ctx(), v, super::chat_gif_plays(ui, rect)).unwrap_or_else(|| still.clone()),
+                let px = rect.size() * ui.ctx().pixels_per_point();
+                let url = match video.as_deref().map(|v| crate::video::shown_key(v, px.x, px.y)) {
+                    Some(v) if !crate::video::failed(&v) => {
+                        let play = super::chat_gif_plays(ui, rect);
+                        let frame = if play && !ui.is_rect_visible(rect) { crate::video::nearby_frame(&v) } else { crate::video::current_frame(ui.ctx(), &v, play) };
+                        frame.unwrap_or_else(|| still.clone())
+                    }
                     _ => super::animated_or_still(ui, rect, e.gif_url().as_deref(), &still),
                 };
                 egui::Image::new(url).rounding(8.0).paint_at(ui, rect);
@@ -520,13 +672,13 @@ impl RustCord {
     fn embed_image(&self, ui: &mut Ui, img: &EmbedMedia, max_w: f32, max_h: f32, rounding: f32, actions: &mut Vec<UiAction>) {
         let (dw, dh) = dims(img, (400.0, 300.0));
         let (w, h) = fit(dw, dh, max_w.min(ui.available_width()), max_h);
-        let url = media_url(img);
+        let url = media_view(img, None);
         let shown = media_sized(ui, img, w, h);
         let r = super::media_image(ui, &shown, vec2(w, h), rounding, img.placeholder.as_deref());
         super::note_media(ui, &r, &url, &img.url);
         let (rect, id) = (r.rect, r.id);
         if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-            actions.push(UiAction::View(crate::features::MediaView { image: media_moving(img), video: None, link: img.url.clone(), size: Some((dw, dh)), file: None }));
+            actions.push(UiAction::View(crate::features::MediaView { image: url, video: None, link: img.url.clone(), size: Some((dw, dh)), file: None }));
         }
         self.gif_star(ui, rect, id, || StarGif::of_picture(img), actions);
     }
@@ -632,12 +784,13 @@ impl RustCord {
         let text = ui.painter_at(Rect::from_min_max(pos2(x, rect.top()), pos2(rect.right() - 56.0, rect.bottom())));
         let mid = if compact { rect.center().y } else { art_rect.top() + 36.0 };
         let provider = e.provider.as_ref().map(|p| p.name.as_str()).unwrap_or("");
-        text.text(pos2(x, mid - 22.0), Align2::LEFT_CENTER, provider, FontId::proportional(11.0), crate::style::rgba(255, 255, 255, 150));
+        let right = Some(rect.right() - 56.0);
+        super::paint_emoji_line(ui, &text, pos2(x, mid - 22.0), provider, FontId::proportional(11.0), crate::style::rgba(255, 255, 255, 150), false, right);
         if let Some(title) = &e.title {
-            super::paint_text_emoji(ui, &text, pos2(x, mid - 4.0), title, bold_font(14.0), Color32::WHITE);
+            super::paint_emoji_line(ui, &text, pos2(x, mid - 4.0), title, bold_font(14.0), Color32::WHITE, false, right);
         }
         if let Some(d) = e.description.as_deref().and_then(|d| d.lines().next()) {
-            super::paint_text_emoji(ui, &text, pos2(x, mid + 15.0), d, FontId::proportional(12.0), crate::style::rgba(255, 255, 255, 170));
+            super::paint_emoji_line(ui, &text, pos2(x, mid + 15.0), d, FontId::proportional(12.0), crate::style::rgba(255, 255, 255, 170), false, right);
         }
         if !compact {
             ui.painter().text(pos2(rect.left() + pad, art_rect.bottom() + 24.0), Align2::LEFT_CENTER, crate::i18n::trf("Press play to load the {provider} player", &[("provider", &provider)]), FontId::proportional(13.0), crate::style::rgba(255, 255, 255, 120));
@@ -678,12 +831,12 @@ impl RustCord {
                     bare = false;
                 } else if let Some(p) = poster {
                     let image = egui::Image::new(p).rounding(rounding);
-                    let poll = image.load_for_size(ui.ctx(), rect.size());
-                    bare = !matches!(poll, Ok(egui::load::TexturePoll::Ready { .. }));
                     // (A poster that failed would draw egui's warning sign
-                    // over the box: the black box shows instead.)
-                    if poll.is_ok() {
-                        image.paint_at(ui, rect);
+                    // over the box: the black box shows instead; once ready,
+                    // contain it inside `rect` just like a playing frame.)
+                    if let Ok(egui::load::TexturePoll::Ready { texture }) = image.load_for_size(ui.ctx(), rect.size()) {
+                        bare = false;
+                        image.paint_at(ui, super::contained(rect, texture.size));
                     }
                 }
             }
@@ -932,7 +1085,7 @@ impl RustCord {
                 let actions = &mut local;
                 // Footer: icon, text • timestamp (12 px medium, wraps).
                 let footer = e.footer.as_ref().filter(|f| !f.text.is_empty());
-                let footer_icon = footer.and_then(|f| f.proxy_icon_url.clone().or_else(|| f.icon_url.clone())).filter(|u| !u.is_empty());
+                let footer_icon = footer.and_then(|f| f.icon()).map(str::to_string);
                 let mut footer_text = footer.map(|f| f.text.clone()).unwrap_or_default();
                 if let Some(ts) = &e.timestamp {
                     let when = footer_time(ts);
@@ -975,13 +1128,13 @@ impl RustCord {
                                 self.covered_box(ui, vec2(w, h), 4.0, &sens, false, actions);
                                 return;
                             }
-                            let url = media_url(th);
+                            let url = media_view(th, None);
                             let shown = media_sized(ui, th, w, h);
                             let r = super::media_image(ui, &shown, vec2(w, h), 4.0, th.placeholder.as_deref());
                             super::note_media(ui, &r, &url, &th.url);
                             let rect = r.rect;
                             if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                actions.push(UiAction::View(crate::features::MediaView { image: media_moving(th), video: None, link: th.url.clone(), size: Some((dw, dh)), file: None }));
+                                actions.push(UiAction::View(crate::features::MediaView { image: url, video: None, link: th.url.clone(), size: Some((dw, dh)), file: None }));
                             }
                             self.sensitive_eye(ui, rect, &sens, actions);
                         });
@@ -1014,6 +1167,7 @@ impl RustCord {
                 }
 
                 if !footer_text.is_empty() {
+                    let right = ui.min_rect().right();
                     ui.add_space(8.0);
                     let (text, font) = (footer_text, footer_font);
                     ui.horizontal(|ui| {
@@ -1025,9 +1179,13 @@ impl RustCord {
                         if text_w <= ui.available_width() {
                             // (16 px lines; 20 next to the icon.)
                             let (row, _) = ui.allocate_exact_size(vec2(text_w.ceil(), if ui.min_rect().width() > 1.0 { 20.0 } else { 16.0 }), Sense::hover());
-                            super::paint_text_emoji(ui, ui.painter(), pos2(row.left(), row.center().y), &text, font, t.text_normal);
+                            super::paint_emoji_line(ui, ui.painter(), pos2(row.left(), row.center().y), &text, font, t.text_normal, false, Some(right.max(row.right())));
                         } else {
-                            ui.add(egui::Label::new(RichText::new(text).font(font).line_height(Some(16.0)).color(t.text_normal)).wrap());
+                            let mut job = egui::text::LayoutJob::single_section(text, egui::TextFormat {
+                                line_height: Some(16.0), ..egui::TextFormat::simple(font, t.text_normal)
+                            });
+                            job.bidi = egui::epaint::text::BidiMode::Start;
+                            ui.add(egui::Label::new(job).wrap());
                         }
                     });
                 }
@@ -1062,7 +1220,10 @@ impl RustCord {
             if hovered {
                 text = text.underline();
             }
-            let r = ui.add(egui::Label::new(text).sense(Sense::hover()));
+            let mut job = egui::text::LayoutJob::default();
+            job.bidi = egui::epaint::text::BidiMode::Start;
+            text.append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::Center);
+            let r = ui.add(egui::Label::new(job).sense(Sense::hover()));
             if let Some(url) = p.url.as_deref() {
                 if super::leaving::link_clicked(&ui.interact(r.rect, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand), url) {
                     actions.push(UiAction::OpenUrl(url.to_string()));
@@ -1071,8 +1232,9 @@ impl RustCord {
         }
         if let Some(a) = e.author.as_ref().filter(|a| !a.name.is_empty()) {
             ui.add_space(8.0);
-            let icon_url = a.proxy_icon_url.clone().or_else(|| a.icon_url.clone()).filter(|u| !u.is_empty());
+            let icon_url = a.icon().map(str::to_string);
             let name_w = super::text_emoji_width(ui, &a.name, &bold_font(14.0)).ceil() + if icon_url.is_some() { 32.0 } else { 0.0 };
+            let name_w = if super::emoji_line_bidi(&a.name, &a.name.chars().collect::<Vec<_>>(), false, true).is_some_and(|(rtl, _)| rtl) { w } else { name_w };
             let (row, resp) = ui.allocate_exact_size(vec2(name_w.min(w), if icon_url.is_some() { 24.0 } else { 22.0 }), Sense::click());
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             let mut x = row.left();
@@ -1082,9 +1244,9 @@ impl RustCord {
             }
             let p = ui.painter_at(row);
             let color = t.header_primary;
-            let r = super::paint_text_emoji(ui, &p, pos2(x, row.center().y), &a.name, bold_font(14.0), color);
+            let r = super::paint_emoji_line(ui, &p, pos2(x, row.center().y), &a.name, bold_font(14.0), color, false, Some(row.right()));
             if let Some(url) = a.url.as_deref() {
-                let over = resp.hover_pos().is_some_and(|pos| pos.x >= x && pos.x <= r.right());
+                let over = resp.hover_pos().is_some_and(|pos| pos.x >= x.max(r.left()) && pos.x <= r.right());
                 if over {
                     ui.painter().hline(r.x_range(), r.bottom() - 1.0, Stroke::new(1.0_f32, color));
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -1100,7 +1262,7 @@ impl RustCord {
             let color = if linked { t.text_link } else { t.header_primary };
             // (Discord's embed titles and field names are semibold, not bold.)
             self.markup_semibold.set(true);
-            let r = ui.scope(|ui| self.render_markdown_with(ui, m, &format!("**{}**", title.replace("**", "")), 16.0, color, linked, actions)).response;
+            let r = ui.scope(|ui| self.render_embed_markdown(ui, m, &format!("**{}**", title.replace("**", "")), 16.0, color, linked, actions)).response;
             self.markup_semibold.set(false);
             if let Some(url) = e.url.as_deref() {
                 let click = ui.interact(r.rect, ui.id().with(("embed_title", m.id.0, title.len())), Sense::click());
@@ -1116,7 +1278,7 @@ impl RustCord {
         // Image, video and GIF embeds have no description.
         if let Some(d) = e.description.as_ref().filter(|s| !s.is_empty() && !matches!(parts.kind, "image" | "video" | "gifv")) {
             ui.add_space(8.0);
-            self.render_markdown_with(ui, m, d, 14.0, t.text_normal, false, actions);
+            self.render_embed_markdown(ui, m, d, 14.0, t.text_normal, false, actions);
         }
         // Fields: up to three inline ones share a row, on a 12-column grid
         // with 8 px gaps (so two are halves, three are thirds).
@@ -1172,12 +1334,12 @@ impl RustCord {
         let t = &self.theme;
         if !f.name.trim().is_empty() {
             self.markup_semibold.set(true);
-            self.render_markdown_with(ui, m, &format!("**{}**", f.name.replace("**", "")), 14.0, t.header_primary, false, actions);
+            self.render_embed_markdown(ui, m, &format!("**{}**", f.name.replace("**", "")), 14.0, t.header_primary, false, actions);
             self.markup_semibold.set(false);
             ui.add_space(2.0);
         }
         if !f.value.trim().is_empty() {
-            self.render_markdown_with(ui, m, &f.value, 14.0, t.text_normal, false, actions);
+            self.render_embed_markdown(ui, m, &f.value, 14.0, t.text_normal, false, actions);
         }
     }
 
@@ -1215,7 +1377,7 @@ impl RustCord {
                 self.paint_sensitive(ui, r, rounding, &sens, false, actions);
                 continue;
             }
-            let url = media_url(img);
+            let url = media_view(img, None);
             let (nw, nh) = dims(img, (400.0, 300.0));
             let cover = (r.width() / nw.max(1.0)).max(r.height() / nh.max(1.0));
             let shown = media_sized(ui, img, nw * cover, nh * cover);
@@ -1226,7 +1388,7 @@ impl RustCord {
             super::note_media(ui, &resp, &url, &img.url);
             let id = resp.id;
             if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                actions.push(UiAction::View(crate::features::MediaView { image: media_moving(img), video: None, link: img.url.clone(), size: Some(dims(img, (400.0, 300.0))), file: None }));
+                actions.push(UiAction::View(crate::features::MediaView { image: url, video: None, link: img.url.clone(), size: Some(dims(img, (400.0, 300.0))), file: None }));
             }
             self.gif_star(ui, r, id, || StarGif::of_picture(img), actions);
             self.sensitive_eye(ui, r, &sens, actions);
@@ -1323,23 +1485,30 @@ impl RustCord {
                 }
             }
             3 | 5 | 6 | 7 | 8 => self.select_menu(ui, m, c, actions),
-            // Section: text on the left, a thumbnail / button on the right.
-            9 => {
+            // Section: text on the left, a thumbnail / button on the right;
+            // the newer kind (29) can have a thumbnail on the left, too.
+            9 | 29 => {
                 ui.add_space(4.0);
                 let w = ui.available_width().min(card_cap(self.prefs.wide_cards, 560.0));
+                let (left, right) = (c.leading_accessory.as_deref(), c.accessory.as_deref().or(c.trailing_accessory.as_deref()));
                 ui.horizontal_top(|ui| {
-                    let side = match c.accessory.as_deref().map(|a| a.kind) {
+                    let side = |of: Option<&Component>| match of.map(|a| a.kind) {
                         Some(11) => 85.0 + 16.0,
                         Some(2) => 140.0,
+                        Some(OVERFLOW_MENU) => 32.0 + 16.0,
                         _ => 0.0,
                     };
+                    if let Some(acc) = left {
+                        ui.vertical(|ui| self.component_ui(ui, m, acc, actions));
+                        ui.add_space(16.0);
+                    }
                     ui.vertical(|ui| {
-                        ui.set_width((w - side).max(120.0));
+                        ui.set_width((w - side(left) - side(right)).max(120.0));
                         for child in &c.components {
                             self.component_ui(ui, m, child, actions);
                         }
                     });
-                    if let Some(acc) = c.accessory.as_deref() {
+                    if let Some(acc) = right {
                         ui.add_space(16.0);
                         ui.vertical(|ui| self.component_ui(ui, m, acc, actions));
                     }
@@ -1357,56 +1526,37 @@ impl RustCord {
                         self.covered_box(ui, vec2(85.0, 85.0), 8.0, &sens, false, actions);
                         return;
                     }
-                    let url = media.best_url();
-                    let (rect, r) = ui.allocate_exact_size(vec2(85.0, 85.0), Sense::click());
-                    if !super::vencord_extras::cover_blurred(ui, rect, 8.0, None) {
-                        egui::Image::new(super::chat_anim(ui, rect, &url)).rounding(8.0).paint_at(ui, rect);
+                    let spoiler_key = COMPONENT_SPOILER_KEY + component_media_slot(&media.url);
+                    if c.spoiler && !self.spoiler_shown((m.id, spoiler_key)) {
+                        let (rect, resp) = ui.allocate_exact_size(vec2(85.0, 85.0), Sense::click());
+                        paint_component_spoiler(ui, t, rect, Rounding::same(8.0), media, resp.hovered());
+                        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                            actions.push(UiAction::Reveal(m.id, spoiler_key));
+                        }
+                        return;
                     }
-                    super::note_media(ui, &r, &url, &media.url);
+                    let (shown, view_url) = if media.is_video() {
+                        let poster = video_poster_url(media, ui.ctx().pixels_per_point(), 85.0, 85.0).unwrap_or_else(|| media.best_url());
+                        (poster.clone(), poster)
+                    } else {
+                        let em = unfurled_as_embed_media(media);
+                        let shown = media_sized_with_type(ui, &em, media.content_type.as_deref(), 85.0, 85.0);
+                        (shown, media_view(&em, media.content_type.as_deref()))
+                    };
+                    let (rect, r) = ui.allocate_exact_size(vec2(85.0, 85.0), Sense::click());
+                    if !super::vencord_extras::cover_blurred(ui, rect, 8.0, media.placeholder.as_deref()) {
+                        ui.painter().rect_filled(rect, 8.0, overlay(0.06));
+                        super::paint_cover(ui, rect, &super::chat_anim(ui, rect, &shown), Rounding::same(8.0));
+                    }
+                    super::note_media(ui, &r, &view_url, &media.url);
                     if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                         let size = media.width.zip(media.height).map(|(w, h)| (w as f32, h as f32));
-                        actions.push(UiAction::View(crate::features::MediaView { image: url, video: None, link: media.url.clone(), size, file: None }));
+                        actions.push(UiAction::View(crate::features::MediaView { image: view_url, video: None, link: media.url.clone(), size, file: None }));
                     }
                     self.sensitive_eye(ui, rect, &sens, actions);
                 }
             }
-            12 => {
-                ui.add_space(4.0);
-                let w = ui.available_width().min(card_cap(self.prefs.wide_cards, 520.0));
-                let items: Vec<EmbedMedia> = c
-                    .items
-                    .iter()
-                    .map(|i| {
-                        // (A component's media has flags of its own: 1 for one that moves.)
-                        let flags = if i.media.flags & 1 != 0 { super::gif_star::ANIMATED } else { 0 };
-                        EmbedMedia { url: i.media.url.clone(), proxy_url: i.media.proxy_url.clone(), width: i.media.width, height: i.media.height, placeholder: i.media.placeholder.clone(), flags }
-                    })
-                    .collect();
-                let mask = self.sensitive_mask(m);
-                let covers: Vec<Cover> = c.items.iter().map(|i| self.component_cover(m, &i.media, mask)).collect();
-                if items.len() == 1 {
-                    let img = &items[0];
-                    let (iw, ih) = fit(img.width.unwrap_or(520) as f32, img.height.unwrap_or(300) as f32, w, 350.0);
-                    if covers[0].hides() {
-                        self.covered_box(ui, vec2(iw, ih), 8.0, &covers[0], true, actions);
-                        return;
-                    }
-                    let url = media_url(img);
-                    let shown = media_sized(ui, img, iw, ih);
-                    let r = super::media_image(ui, &shown, vec2(iw, ih), 8.0, img.placeholder.as_deref());
-                    super::note_media(ui, &r, &url, &img.url);
-                    let rect = r.rect;
-                    if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                        let size = img.width.zip(img.height).map(|(w, h)| (w as f32, h as f32));
-                        actions.push(UiAction::View(crate::features::MediaView { image: media_moving(img), video: None, link: img.url.clone(), size, file: None }));
-                    }
-                    self.sensitive_eye(ui, rect, &covers[0], actions);
-                } else {
-                    let refs: Vec<&EmbedMedia> = items.iter().collect();
-                    let gh = (w * 0.6).round();
-                    self.gallery(ui, &refs[..refs.len().min(4)], &covers, w, if self.prefs.wide_cards { gh.min(420.0) } else { gh }, actions);
-                }
-            }
+            12 => self.media_gallery_ui(ui, m, &c.items, actions),
             13 => {
                 if let Some(f) = &c.file {
                     let name = f.url.rsplit('/').next().unwrap_or("file").to_string();
@@ -1443,7 +1593,10 @@ impl RustCord {
                         ui.set_width(w - 36.0);
                         ui.spacing_mut().item_spacing.y = 4.0;
                         for child in &c.components {
-                            self.component_ui(ui, m, child, actions);
+                            match child.kind {
+                                COLLAPSIBLE => self.folds_ui(ui, m, child, true, actions),
+                                _ => self.component_ui(ui, m, child, actions),
+                            }
                         }
                     });
                 if let Some(col) = c.accent_color {
@@ -1452,56 +1605,296 @@ impl RustCord {
                     paint_embed_bar(ui.painter(), r, 8.0, outline.width, bar);
                 }
             }
+            COLLAPSIBLE => self.folds_ui(ui, m, c, false, actions),
+            OVERFLOW_MENU => self.overflow_menu(ui, m, c, actions),
             _ => {}
         }
     }
 
-    /// A select menu like Discord's: a 400 × 40 box with the placeholder (or
-    /// the default pick) and a chevron; clicking drops the option list
-    /// (above when there is no room below); choosing one sends it to the app.
-    fn select_menu(&self, ui: &mut Ui, m: &Message, c: &Component, actions: &mut Vec<UiAction>) {
+    /// Components V2 `Collapsible` (type 24): sections folded away under their
+    /// titles. Each starts open or closed as the app says, and a press on its
+    /// title turns that round while RustCord runs. `inside`: in a container.
+    fn folds_ui(&self, ui: &mut Ui, m: &Message, c: &Component, inside: bool, actions: &mut Vec<UiAction>) {
         let t = &self.theme;
-        let w = ui.available_width().min(card_cap(self.prefs.wide_cards, 400.0));
+        const PAD: f32 = 12.0;
+        const ARROW: f32 = 18.0;
+        ui.add_space(4.0);
+        let w = if inside { ui.available_width() } else { ui.available_width().min(card_cap(self.prefs.wide_cards, 600.0)) };
+        let edge = Stroke::new(1.0_f32, t.border_subtle);
+        let fill = if inside { Color32::TRANSPARENT } else { t.surface_high };
+        Frame::none().fill(fill).stroke(edge).rounding(8.0).show(ui, |ui| {
+            ui.set_width(w);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (i, section) in c.items.iter().enumerate() {
+                let Some(label) = section.label.as_deref() else { continue };
+                let id = egui::Id::new(("fold", m.id.0, c.id, i));
+                let open = ui.data(|d| d.get_temp(id)).unwrap_or(section.expanded);
+                // The title, 14 px medium, on one line; in 12 px what it's
+                // about, on two at most; an arrow at the right.
+                let room = w - 3.0 * PAD - ARROW;
+                let about = section.description.as_deref().filter(|d| !d.is_empty()).map(|d| {
+                    let mut job = egui::text::LayoutJob::simple(d.to_owned(), FontId::proportional(12.0), t.text_muted, room);
+                    (job.wrap.max_rows, job.wrap.overflow_character) = (2, Some('…'));
+                    ui.painter().layout_job(job)
+                });
+                let about_h = about.as_ref().map_or(0.0, |g| g.size().y);
+                let (r, resp) = ui.allocate_exact_size(vec2(w, 2.0 * PAD + 18.0 + about_h), Sense::click());
+                super::a11y(&resp, egui::WidgetType::CollapsingHeader, label);
+                if i > 0 {
+                    ui.painter().hline(r.x_range(), r.top(), edge);
+                }
+                if resp.hovered() {
+                    ui.painter().rect_filled(r.shrink(4.0), 4.0, t.bg_hover);
+                }
+                let at = r.min + vec2(PAD, PAD);
+                let line = Rect::from_min_size(at, vec2(room, 18.0));
+                super::paint_text_emoji(ui, &ui.painter_at(line), pos2(line.left(), line.center().y), label, crate::style::medium(14.0), t.text_normal);
+                if let Some(about) = about {
+                    ui.painter().galley(pos2(at.x, line.bottom()), about, t.text_muted);
+                }
+                let arrow = Rect::from_center_size(pos2(r.right() - PAD - ARROW / 2.0, r.center().y), vec2(ARROW, ARROW));
+                super::paint_icon(ui.painter(), arrow, if open { crate::style::icon::CHEVRON_DOWN } else { crate::style::icon::CHEVRON_SMALL_RIGHT }, t.interactive_hover);
+                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    ui.data_mut(|d| d.insert_temp(id, !open));
+                }
+                if open {
+                    Frame::none().inner_margin(Margin { left: PAD, right: PAD, top: 0.0, bottom: PAD }).show(ui, |ui| {
+                        ui.set_width(w - 2.0 * PAD);
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        for child in &section.components {
+                            self.component_ui(ui, m, child, actions);
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    /// Components V2 `MediaGallery` (type 12): 1–10 pictures and/or videos,
+    /// laid out like Discord's media mosaic, with inline video playback,
+    /// spoilers, ALT badges, and multi-image lightbox navigation.
+    fn media_gallery_ui(&self, ui: &mut Ui, m: &Message, items: &[MediaItem], actions: &mut Vec<UiAction>) {
+        if items.is_empty() {
+            return;
+        }
+        ui.add_space(4.0);
+        let w = ui.available_width().min(card_cap(self.prefs.wide_cards, 520.0));
+        let mask = self.sensitive_mask(m);
+        let covers: Vec<Cover> = items.iter().map(|i| self.component_cover(m, &i.media, mask)).collect();
+        let spoiler_keys: Vec<usize> = items.iter().map(|i| COMPONENT_SPOILER_KEY + component_media_slot(&i.media.url)).collect();
+        let is_spoilered = |idx: usize| items[idx].spoiler && !self.spoiler_shown((m.id, spoiler_keys[idx]));
+        let open_image = |clicked: usize| {
+            let mut views = Vec::new();
+            let mut index = 0;
+            for (i, item) in items.iter().enumerate() {
+                if item.media.is_video() || covers[i].hides() || is_spoilered(i) {
+                    continue;
+                }
+                if i == clicked {
+                    index = views.len();
+                }
+                views.push(component_media_view(&item.media));
+            }
+            if views.is_empty() {
+                views.push(component_media_view(&items[clicked].media));
+            }
+            UiAction::ViewMany(crate::features::Viewer { items: views, index, from: Some((m.channel_id, m.id)) })
+        };
+
+        if items.len() == 1 {
+            let item = &items[0];
+            let media = &item.media;
+            let video = media.is_video();
+            let size = if video {
+                gallery_video_size(media.width, media.height, w)
+            } else {
+                let (iw, ih) = fit(media.width.unwrap_or(520) as f32, media.height.unwrap_or(300) as f32, w, 350.0);
+                vec2(iw, ih)
+            };
+            if covers[0].hides() {
+                self.covered_box(ui, size, 8.0, &covers[0], true, actions);
+                return;
+            }
+            if is_spoilered(0) {
+                let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                paint_component_spoiler(ui, &self.theme, rect, Rounding::same(8.0), media, resp.hovered());
+                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    actions.push(UiAction::Reveal(m.id, spoiler_keys[0]));
+                }
+                return;
+            }
+            if video {
+                let playback = media.playback_url();
+                let poster = video_poster_url(media, ui.ctx().pixels_per_point(), size.x, size.y);
+                let rect = self.video_box(ui, &playback, poster.as_deref(), size, 8.0, actions);
+                self.video_save_button(ui, rect, &playback);
+                self.sensitive_eye(ui, rect, &covers[0].on_video(true), actions);
+                return;
+            }
+            let em = unfurled_as_embed_media(media);
+            let url = media_view(&em, media.content_type.as_deref());
+            let shown = media_sized_with_type(ui, &em, media.content_type.as_deref(), size.x, size.y);
+            let r = super::media_image(ui, &shown, size, 8.0, media.placeholder.as_deref());
+            super::note_media(ui, &r, &url, &media.url);
+            paint_alt_badge(ui, r.rect, item.description.as_deref(), ui.id().with(("gallery_alt", m.id.0, &media.url)));
+            let (rect, id) = (r.rect, r.id);
+            if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                actions.push(open_image(0));
+            }
+            self.gif_star(ui, rect, id, || StarGif::of_picture(&em), actions);
+            self.sensitive_eye(ui, rect, &covers[0], actions);
+            return;
+        }
+
+        let sizes: Vec<(f32, f32)> = items.iter().map(|i| (i.media.width.unwrap_or(520) as f32, i.media.height.unwrap_or(300) as f32)).collect();
+        let (cells, height) = super::chat::mosaic(&sizes, w);
+        let (area, area_resp) = ui.allocate_exact_size(vec2(w, height), Sense::hover());
+        let scope = area_resp.id.with("component_gallery");
+        let corners = [area.left_top(), area.right_top(), area.left_bottom(), area.right_bottom()];
+        for (i, ((item, cell), &(iw, ih))) in items.iter().zip(cells).zip(&sizes).enumerate() {
+            let rect = cell.translate(area.min.to_vec2());
+            let round = |p: egui::Pos2| if corners.iter().any(|c| (*c - p).length() < 1.0) { 8.0 } else { 2.0 };
+            let rounding = Rounding { nw: round(rect.left_top()), ne: round(rect.right_top()), sw: round(rect.left_bottom()), se: round(rect.right_bottom()) };
+            let media = &item.media;
+            let video = media.is_video();
+            let sens = covers[i].in_cell(i);
+            if sens.hides() {
+                self.paint_sensitive(ui, rect, rounding, &sens, false, actions);
+            } else if is_spoilered(i) {
+                let resp = ui.interact(rect, scope.with((i, &media.url)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                paint_component_spoiler(ui, &self.theme, rect, rounding, media, resp.hovered());
+                if resp.clicked() {
+                    actions.push(UiAction::Reveal(m.id, spoiler_keys[i]));
+                }
+            } else if video {
+                let playback = media.playback_url();
+                let poster = video_poster_url(media, ui.ctx().pixels_per_point(), rect.width(), rect.height());
+                let mut cell_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                self.video_box(&mut cell_ui, &playback, poster.as_deref(), rect.size(), 2.0, actions);
+                self.video_save_button(ui, rect, &playback);
+            } else {
+                let resp = ui.interact(rect, scope.with((i, &media.url)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                let em = unfurled_as_embed_media(media);
+                let url = media_view(&em, media.content_type.as_deref());
+                let (cw, ch) = super::chat::cover(iw, ih, rect.size());
+                let shown = media_sized_with_type(ui, &em, media.content_type.as_deref(), cw, ch);
+                if !super::vencord_extras::cover_blurred(ui, rect, rounding, media.placeholder.as_deref()) {
+                    ui.painter().rect_filled(rect, rounding, overlay(0.06));
+                    super::paint_cover(ui, rect, &super::chat_anim(ui, rect, &shown), rounding);
+                }
+                super::note_media(ui, &resp, &url, &media.url);
+                paint_alt_badge(ui, rect, item.description.as_deref(), scope.with(("alt", i)));
+                let id = resp.id;
+                if resp.clicked() {
+                    actions.push(open_image(i));
+                }
+                self.gif_star(ui, rect, id, || StarGif::of_picture(&em), actions);
+            }
+            if sens.shown {
+                self.sensitive_eye(ui, rect, &sens.on_video(video), actions);
+            }
+        }
+    }
+
+    /// An app's select menu under its message. What you pick goes to the app
+    /// when the menu shuts, all of it at once: an app that gives you a role
+    /// for each pick takes the ones it isn't told of away again.
+    fn select_menu(&self, ui: &mut Ui, m: &Message, c: &Component, actions: &mut Vec<UiAction>) {
         let custom_id = c.custom_id.clone().unwrap_or_default();
         let waiting = self.interaction_state(m.id, Some(&custom_id));
         let off = control_off(c, waiting.is_some(), self.store.lurking_in(m.channel_id));
-        let fade = if off { 0.5 } else { 1.0 };
-        let multi = c.kind == 3 && c.max_values.unwrap_or(1) > 1;
-        let max = c.max_values.unwrap_or(1) as usize;
-        let min = c.min_values.unwrap_or(1) as usize;
-        // Multi: pending picks (client side), or the defaults until the first toggle.
-        let picks: Vec<String> = if !multi {
-            Vec::new()
-        } else if let Some(p) = self.select_picks.get(&(m.id, custom_id.clone())) {
-            p.clone()
-        } else {
-            c.options.iter().filter(|o| o.default).map(|o| o.value.clone()).collect()
-        };
-        let current = if multi { None } else { c.options.iter().find(|o| o.default) };
-        let multi_text = if picks.is_empty() { None } else { Some(multi_label(&c.options, &picks)) };
-        let label = current.map(|o| o.label.clone()).or(multi_text).or_else(|| c.placeholder.clone()).unwrap_or_else(|| crate::i18n::tr("Make a selection").into());
         // (By where it's drawn: a message can be in the chat and in a search's
         // results at once.)
         let menu = ui.id().with(("select_menu", m.id.0, &custom_id));
-        let open = !off && self.open_select == Some(menu);
+        let open = self.open_select == Some(menu);
+        // What the app was told last, else what it picked itself.
+        let key = (m.id, custom_id);
+        let before = self.menu_picks.get(&key).cloned().unwrap_or_else(|| self.default_picks(c, m.channel_id));
+        let collected = menu.with("picks");
+        let mut picked = open.then(|| ui.data(|d| d.get_temp::<Vec<SelectOption>>(collected))).flatten().unwrap_or_else(|| before.clone());
+        let look = MenuBox {
+            id: menu,
+            menu: c,
+            channel: m.channel_id,
+            width: ui.available_width().min(card_cap(self.prefs.wide_cards, 400.0)),
+            open: open && !off,
+            off,
+            waiting: waiting == Some(true),
+            clearable: picks_allowed(c, 0, false),
+        };
+        let toggled = self.menu_box(ui, look, &mut picked);
+        if !open {
+            if toggled {
+                ui.data_mut(|d| d.insert_temp(collected, before));
+                actions.push(UiAction::OpenSelect(menu));
+            }
+        } else if off || toggled {
+            if !off && worth_telling(c, &before, &picked) {
+                actions.push(UiAction::Interact { channel: m.channel_id, msg: m.id, component_type: c.kind, custom_id: key.1, values: Some(picked) });
+            }
+            ui.data_mut(|d| d.remove::<Vec<SelectOption>>(collected));
+            actions.push(UiAction::CloseSelect(menu));
+        } else {
+            ui.data_mut(|d| d.insert_temp(collected, picked));
+        }
+    }
+
+    /// What a menu has picked to begin with: the options its app marked, and
+    /// the people, roles and channels it named (those known here).
+    pub(super) fn default_picks(&self, c: &Component, channel: Id) -> Vec<SelectOption> {
+        let guild = self.store.channels.get(&channel).and_then(|ch| ch.guild_id);
+        let named = c.default_values.iter().filter_map(|v| {
+            let label = match v.kind.as_str() {
+                "user" => self.menu_name(guild, v.id)?,
+                "role" => self.store.guilds.get(&guild?)?.guild.roles.iter().find(|r| r.id == v.id)?.name.clone(),
+                "channel" => channel_label(self.store.channels.get(&v.id).filter(|x| x.guild_id == guild && offers_kind(c, x.kind))?),
+                _ => return None,
+            };
+            Some(choice(label, v.id))
+        });
+        c.options.iter().filter(|o| o.default).cloned().chain(named).collect()
+    }
+
+    /// A select menu like Discord's, for a message or a form: a 40 px tall box
+    /// with the placeholder (or what is picked) and a chevron, and while it's
+    /// open its list, over the box when there is no room below. What you click
+    /// there changes `picked`. True when the menu is to open or to shut.
+    pub(super) fn menu_box(&self, ui: &mut Ui, look: MenuBox, picked: &mut Vec<SelectOption>) -> bool {
+        let t = &self.theme;
+        let MenuBox { id: menu, menu: c, channel, width: w, open, off, waiting, clearable } = look;
+        let fade = if off { 0.5 } else { 1.0 };
+        let placeholder = c.placeholder.as_deref().unwrap_or_else(|| crate::i18n::tr("Make a selection"));
         // Discord sends no options for user, role, mentionable and channel
         // menus: the app lists them, searched in the menu's box.
         let listed = c.kind != 3 && c.options.is_empty();
         let (rect, resp) = ui.allocate_exact_size(vec2(w, 40.0), if off { Sense::hover() } else { Sense::click() });
         let border = if open { t.accent } else { overlay(0.2) };
         ui.painter().rect(rect, 8.0, Color32::from_black_alpha(31).gamma_multiply(fade), Stroke::new(1.0_f32, border.gamma_multiply(fade)));
-        let choices = (open && listed).then(|| self.listed_menu(ui, m, c, menu, rect, &label));
-        if waiting == Some(true) {
+        let choices = (open && listed).then(|| self.listed_menu(ui, channel, c, menu, rect, picked, placeholder));
+        if waiting {
             super::interactions::loading_dots(ui, rect.center(), t.text_normal);
         } else if choices.is_none() {
-            let mut x = rect.left() + 12.0;
-            if let Some(url) = current.and_then(|o| o.emoji.as_ref()).and_then(emoji_url) {
-                super::paint_contained(ui, Rect::from_center_size(pos2(x + 11.0, rect.center().y), vec2(22.0, 22.0)), egui::Image::new(url).tint(Color32::WHITE.gamma_multiply(fade)));
-                x += 30.0;
+            let (mut x, end) = (rect.left() + 12.0, rect.right() - 34.0);
+            let p = ui.painter_at(Rect::from_min_max(pos2(x, rect.top()), pos2(end, rect.bottom())));
+            let font = crate::style::medium(16.0);
+            if picked.is_empty() {
+                super::paint_text_emoji(ui, &p, pos2(x, rect.center().y), placeholder, font.clone(), t.text_muted.gamma_multiply(fade));
             }
-            let fg = if current.is_some() || !picks.is_empty() { t.text_normal } else { t.text_muted };
-            let p = ui.painter_at(Rect::from_min_max(pos2(x, rect.top()), pos2(rect.right() - 34.0, rect.bottom())));
-            super::paint_text_emoji(ui, &p, pos2(x, rect.center().y), &label, crate::style::medium(16.0), fg.gamma_multiply(fade));
+            // (A person's picture and the like: smaller where there can be several.)
+            let px = if most_picks(c) > 1 { 16.0 } else { 24.0 };
+            for (i, o) in picked.iter().enumerate() {
+                if x + 22.0 > end {
+                    break;
+                }
+                if let Some(url) = o.emoji.as_ref().and_then(emoji_url) {
+                    super::paint_contained(ui, Rect::from_center_size(pos2(x + 11.0, rect.center().y), vec2(22.0, 22.0)), egui::Image::new(url).tint(Color32::WHITE.gamma_multiply(fade)));
+                    x += 30.0;
+                } else if listed && self.menu_picture(ui, channel, c.kind, o, Rect::from_center_size(pos2(x + px / 2.0, rect.center().y), vec2(px, px)), fade, None) {
+                    x += px + 8.0;
+                }
+                let name = if i + 1 < picked.len() { format!("{},", o.label) } else { o.label.clone() };
+                x = super::paint_text_emoji(ui, &p, pos2(x, rect.center().y), &name, font.clone(), t.text_normal.gamma_multiply(fade)).right() + 5.0;
+            }
         }
         // Discord's chevron (18 px box; up while open).
         let cc = pos2(rect.right() - 17.0, rect.center().y);
@@ -1509,20 +1902,24 @@ impl RustCord {
         let chevron = vec![pos2(cc.x - 5.0, cc.y - dy), pos2(cc.x, cc.y + dy), pos2(cc.x + 5.0, cc.y - dy)];
         ui.painter().add(egui::Shape::line(chevron, Stroke::new(1.8_f32, t.interactive_normal.gamma_multiply(fade))));
         let resp = resp.on_hover_cursor(if off { CursorIcon::NotAllowed } else { CursorIcon::PointingHand });
-        if resp.clicked() {
-            actions.push(UiAction::ToggleSelect(menu));
-        }
+        let mut toggled = resp.clicked();
         if !open {
-            return;
+            return toggled;
         }
         let options: &[SelectOption] = choices.as_deref().map_or(&c.options, |v| v.as_slice());
-        // The list: 8 px from the box, at most 282 px tall.
-        let row_h = |o: &SelectOption| if o.description.is_some() { 56.0 } else { 40.0 };
-        let footer_h = if multi { 44.0 } else { 0.0 };
-        let list_h = (options.iter().map(row_h).sum::<f32>().max(40.0) + 2.0).min(282.0) + footer_h;
+        let (several, full) = (most_picks(c) > 1, picked.len() >= most_picks(c));
+        // The list: 8 px from the box, at most 282 px tall; five people, roles
+        // or channels.
+        let row_h = |o: &SelectOption| match &o.description {
+            _ if listed => 44.0,
+            Some(_) => 56.0,
+            None => 40.0,
+        };
+        let list_h = (options.iter().map(row_h).sum::<f32>().max(40.0) + 2.0).min(if listed { 222.0 } else { 282.0 });
         let below = rect.bottom() + 8.0 + list_h <= ui.ctx().screen_rect().bottom() - 8.0;
         let pos = if below { pos2(rect.left(), rect.bottom() + 8.0) } else { pos2(rect.left(), rect.top() - 8.0 - list_h) };
-        let area = egui::Area::new(menu.with("list")).order(egui::Order::Foreground).fixed_pos(pos).show(ui.ctx(), |ui| {
+        let order = ui.layer_id().order.max(egui::Order::Foreground);
+        let area = egui::Area::new(menu.with("list")).order(order).fixed_pos(pos).show(ui.ctx(), |ui| {
             Frame::none()
                 .fill(t.bg_floating)
                 .stroke(Stroke::new(1.0_f32, t.border_subtle))
@@ -1531,73 +1928,85 @@ impl RustCord {
                 .show(ui, |ui| {
                     ui.set_width(w - 2.0);
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                    crate::ui::scroll::vertical().max_height(list_h - 2.0 - footer_h).show(ui, |ui| {
+                    crate::ui::scroll::vertical().max_height(list_h - 2.0).show(ui, |ui| {
                         ui.set_width(w - 2.0);
                         if options.is_empty() {
                             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
-                            ui.painter().text(r.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, crate::i18n::tr("No results found."), FontId::proportional(14.0), t.text_muted);
+                            ui.painter().text(r.center(), Align2::CENTER_CENTER, crate::i18n::tr("No results found."), FontId::proportional(16.0), t.text_muted);
                         }
                         for o in options {
-                            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h(o)), Sense::click());
-                            let picked = if multi { picks.contains(&o.value) } else { o.default };
-                            if resp.hovered() || picked {
+                            let on = picked.iter().any(|p| p.value == o.value);
+                            // (With as many picked as can be, the others wait.)
+                            let waits = several && full && !on;
+                            let fade = if waits { 0.5 } else { 1.0 };
+                            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h(o)), if waits { Sense::hover() } else { Sense::click() });
+                            if on || (resp.hovered() && !waits) {
                                 ui.painter().rect_filled(r, 0.0, t.bg_hover);
                             }
-                            let mut x = r.left() + 8.0;
+                            let pad = if listed { 12.0 } else { 8.0 };
+                            let mut x = r.left() + pad;
                             if let Some(url) = o.emoji.as_ref().and_then(emoji_url) {
-                                super::paint_contained(ui, Rect::from_center_size(pos2(x + 11.0, r.center().y), vec2(22.0, 22.0)), egui::Image::new(url));
+                                super::paint_contained(ui, Rect::from_center_size(pos2(x + 11.0, r.center().y), vec2(22.0, 22.0)), egui::Image::new(url).tint(Color32::WHITE.gamma_multiply(fade)));
                                 x += 30.0;
+                            } else if listed {
+                                let ground = if on || (resp.hovered() && !waits) { super::over(t.bg_floating, t.bg_hover) } else { t.bg_floating };
+                                if self.menu_picture(ui, channel, c.kind, o, Rect::from_center_size(pos2(x + 12.0, r.center().y), vec2(24.0, 24.0)), fade, Some(ground)) {
+                                    x += 32.0;
+                                }
                             }
-                            let p = ui.painter_at(Rect::from_min_max(pos2(x, r.top()), pos2(r.right() - if picked { 36.0 } else { 8.0 }, r.bottom())));
-                            let ty = if o.description.is_some() { r.top() + 17.0 } else { r.center().y };
-                            super::paint_text_emoji(ui, &p, pos2(x, ty), &o.label, bold_font(14.0), t.header_primary);
-                            if let Some(d) = &o.description {
-                                super::paint_text_emoji(ui, &p, pos2(x, r.top() + 39.0), d, FontId::proportional(14.0), t.text_muted);
+                            // (Several people, roles or channels have a box each.)
+                            let boxed = several && listed;
+                            let p = ui.painter_at(Rect::from_min_max(pos2(x, r.top()), pos2(r.right() - if on || boxed { pad + 28.0 } else { pad }, r.bottom())));
+                            if listed {
+                                let (font, ink) = if on { (crate::style::medium(16.0), t.text_normal) } else { (FontId::proportional(16.0), if resp.hovered() { t.text_normal } else { t.interactive_normal }) };
+                                let name = super::paint_text_emoji(ui, &p, pos2(x, r.center().y), &o.label, font, ink.gamma_multiply(fade));
+                                if let Some(u) = self.menu_person(channel, c.kind, o) {
+                                    let tag = crate::streamer::tag(u, crate::streamer::Identifiable::Auto);
+                                    p.text(pos2(name.right() + 6.0, r.center().y), Align2::LEFT_CENTER, tag, FontId::proportional(14.0), t.text_muted.gamma_multiply(fade));
+                                }
+                            } else {
+                                let ty = if o.description.is_some() { r.top() + 17.0 } else { r.center().y };
+                                super::paint_text_emoji(ui, &p, pos2(x, ty), &o.label, bold_font(14.0), t.header_primary.gamma_multiply(fade));
+                                if let Some(d) = &o.description {
+                                    super::paint_text_emoji(ui, &p, pos2(x, r.top() + 39.0), d, FontId::proportional(14.0), t.text_muted.gamma_multiply(fade));
+                                }
                             }
-                            if picked {
-                                let cc = pos2(r.right() - 20.0, r.center().y);
+                            let cc = pos2(r.right() - pad - 10.0 - if listed { 0.0 } else { 2.0 }, r.center().y);
+                            if boxed {
+                                super::guild_menu::paint_check(ui, t, Rect::from_center_size(cc, vec2(20.0, 20.0)), on);
+                            } else if on {
                                 ui.painter().circle_filled(cc, 10.0, t.accent);
                                 ui.painter().text(cc, Align2::CENTER_CENTER, icon::CHECK, icon_font(10.0), Color32::WHITE);
                             }
-                            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                if multi {
-                                    actions.push(UiAction::PickOption { msg: m.id, custom_id: custom_id.clone(), value: o.value.clone(), max, base: picks.clone() });
-                                } else {
-                                    actions.push(UiAction::Interact { channel: m.channel_id, msg: m.id, component_type: c.kind, custom_id: custom_id.clone(), values: Some(vec![o.value.clone()]) });
-                                }
+                            if resp.on_hover_cursor(if waits { CursorIcon::NotAllowed } else { CursorIcon::PointingHand }).clicked() {
+                                pick(picked, o, several, clearable);
+                                toggled |= !several;
                             }
                         }
                     });
-                    if multi {
-                        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), footer_h), Sense::hover());
-                        ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0_f32, t.border_subtle));
-                        let ok = can_submit(picks.len(), min);
-                        let btn = Rect::from_center_size(pos2(r.right() - 48.0, r.center().y), vec2(76.0, 30.0));
-                        let br = ui.interact(btn, egui::Id::new(("select_done", m.id.0, &custom_id)), if ok { Sense::click() } else { Sense::hover() });
-                        let bg = if ok { if br.hovered() { BRAND.gamma_multiply(0.85) } else { BRAND } } else { BRAND.gamma_multiply(0.4) };
-                        ui.painter().rect_filled(btn, 4.0, bg);
-                        ui.painter().text(btn.center(), Align2::CENTER_CENTER, "Done", crate::style::bold_font(14.0), Color32::WHITE);
-                        if ok && br.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                            log::info!("op=select_submit msg={} custom_id={} count={}", m.id, custom_id, picks.len());
-                            actions.push(UiAction::Interact { channel: m.channel_id, msg: m.id, component_type: c.kind, custom_id: custom_id.clone(), values: Some(picks_in_option_order(&c.options, &picks)) });
-                        }
-                    }
                 });
         });
-        // A click anywhere else (not on the box, which toggles) or Esc closes it.
-        let outside = area.response.clicked_elsewhere() && !resp.clicked() && !ui.rect_contains_pointer(rect);
-        if outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            actions.push(UiAction::ToggleSelect(menu));
+        // (Right above the form it opened from, see `select::Select`.)
+        let (host, list) = (ui.layer_id(), area.response.layer_id);
+        if host.order == list.order {
+            ui.ctx().set_sublayer(host, list);
         }
+        // A click anywhere else (not on the box, which toggles) or Esc closes it.
+        toggled |= area.response.clicked_elsewhere() && !resp.clicked() && !ui.rect_contains_pointer(rect);
+        toggled | ui.input(|i| i.key_pressed(egui::Key::Escape))
     }
 
     /// An open user, role, mentionable or channel menu: a search in its box
     /// (focused as it opens) and what it lists, built when it opens and again
     /// only when the search, or the members and channels RustCord knows,
     /// change. Members RustCord hasn't met are asked of Discord by name once
-    /// typing pauses, as Discord's client does.
-    fn listed_menu(&self, ui: &mut Ui, m: &Message, c: &Component, menu: egui::Id, rect: Rect, hint: &str) -> Arc<Vec<SelectOption>> {
+    /// typing pauses, as Discord's client does. Until you search, what is
+    /// picked already comes first.
+    #[allow(clippy::too_many_arguments)]
+    fn listed_menu(&self, ui: &mut Ui, channel: Id, c: &Component, menu: egui::Id, rect: Rect, picked: &[SelectOption], placeholder: &str) -> Arc<Vec<SelectOption>> {
         let t = &self.theme;
+        let hint = picked.iter().map(|o| o.label.as_str()).collect::<Vec<_>>().join(", ");
+        let hint = if hint.is_empty() { placeholder } else { &hint };
         let id = egui::Id::new("listed_menu");
         let pass = ui.ctx().cumulative_pass_nr();
         let now = ui.input(|i| i.time);
@@ -1629,7 +2038,7 @@ impl RustCord {
             st.typed_at = now;
         }
         // Discord asks once per search (lowercased), 200 ms after the last key.
-        let guild = self.store.channels.get(&m.channel_id).and_then(|ch| ch.guild_id);
+        let guild = self.store.channels.get(&channel).and_then(|ch| ch.guild_id);
         let asking = st.query.trim().to_lowercase();
         if let Some(g) = guild.filter(|_| matches!(c.kind, 5 | 7) && !asking.is_empty() && st.asked != asking) {
             let wait = st.typed_at + 0.2 - now;
@@ -1642,7 +2051,12 @@ impl RustCord {
         }
         let known = (self.store.members.len(), self.store.channels.len());
         if !st.built.as_ref().is_some_and(|(q, n)| *q == st.query && *n == known) {
-            st.options = Arc::new(self.menu_choices(m.channel_id, c, &st.query));
+            let mut found = self.menu_choices(channel, c, &st.query);
+            if st.query.trim().is_empty() {
+                found.retain(|o| !picked.iter().any(|p| p.value == o.value));
+                found.splice(0..0, picked.iter().cloned());
+            }
+            st.options = Arc::new(found);
             st.built = Some((st.query.clone(), known));
         }
         let options = st.options.clone();
@@ -1675,7 +2089,6 @@ impl RustCord {
     /// (not @everyone, highest first); channels of the kinds the app asked
     /// for that you can see. Closer matches first.
     fn menu_choices(&self, channel: Id, c: &Component, query: &str) -> Vec<SelectOption> {
-        use discord::model::channel_kind;
         const LIMIT: usize = 15;
         let Some(ch) = self.store.channels.get(&channel) else { return Vec::new() };
         let needle = query.trim().to_lowercase();
@@ -1692,25 +2105,19 @@ impl RustCord {
                 })
                 .min()
         };
-        let choice = |label: String, value: Id| SelectOption { label, value: value.to_string(), ..Default::default() };
         let mut found: Vec<(u8, String, Id)> = Vec::new();
         if c.kind == 8 {
-            let fits = |k: u8| if c.channel_types.is_empty() { k != channel_kind::GUILD_CATEGORY } else { c.channel_types.contains(&k) };
             let Some(g) = ch.guild_id else {
                 // A DM offers only itself.
                 let name = ch.name.clone().unwrap_or_else(|| ch.recipients.iter().map(|u| u.display_name()).collect::<Vec<_>>().join(", "));
-                return if fits(ch.kind) && rank(&[&name]).is_some() { vec![choice(name, ch.id)] } else { Vec::new() };
+                return if offers_kind(c, ch.kind) && rank(&[&name]).is_some() { vec![choice(name, ch.id)] } else { Vec::new() };
             };
             let mut chans: Vec<(u8, i32, Id, String)> = self
                 .store
                 .channels
                 .values()
-                .filter(|x| x.guild_id == Some(g) && fits(x.kind) && self.store.can_view(x))
-                .filter_map(|x| {
-                    let name = x.name.as_deref().unwrap_or_default();
-                    let mark = if channel_kind::is_voice(x.kind) || x.kind == channel_kind::GUILD_CATEGORY { "" } else { "#" };
-                    rank(&[name]).map(|r| (r, x.position, x.id, format!("{mark}{name}")))
-                })
+                .filter(|x| x.guild_id == Some(g) && offers_kind(c, x.kind) && self.store.can_view(x))
+                .filter_map(|x| rank(&[x.name.as_deref().unwrap_or_default()]).map(|r| (r, x.position, x.id, channel_label(x))))
                 .collect();
             chans.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
             return chans.into_iter().take(LIMIT).map(|(_, _, id, label)| choice(label, id)).collect();
@@ -1726,8 +2133,7 @@ impl RustCord {
                         let username = user.map_or("", |x| x.username.as_str());
                         let shown = member.nick.as_deref().or(user.map(|x| x.display_name())).unwrap_or_default();
                         if let Some(r) = rank(&[shown, username]).filter(|_| !shown.is_empty()) {
-                            let label = member.nick.as_deref().map(String::from).or_else(|| user.map(|x| crate::streamer::name(x).into_owned())).unwrap_or_default();
-                            found.push((r, label, *u));
+                            found.push((r, self.menu_name(Some(g), *u).unwrap_or_default(), *u));
                         }
                     }
                 }
@@ -1758,6 +2164,127 @@ impl RustCord {
         }
         found.into_iter().map(|(_, label, id)| choice(label, id)).collect()
     }
+
+    /// Whom an entry of a people menu (`kind`, see [`RustCord::menu_choices`])
+    /// stands for; none for a role or a channel.
+    fn menu_person(&self, channel: Id, kind: u8, o: &SelectOption) -> Option<&discord::model::User> {
+        let id = Id(o.value.parse().ok()?);
+        (matches!(kind, 5 | 7) && self.menu_role(channel, id).is_none()).then(|| self.store.users.get(&id)).flatten()
+    }
+
+    fn menu_role(&self, channel: Id, id: Id) -> Option<&discord::model::Role> {
+        let guild = self.store.channels.get(&channel)?.guild_id?;
+        self.store.guilds.get(&guild)?.guild.roles.iter().find(|r| r.id == id)
+    }
+
+    /// The picture before an entry of a people, role or channel menu, as in
+    /// Discord's: their avatar (with their status on `ground`, the row's
+    /// colour), the role's icon or a shield in its colour, the channel's
+    /// symbol. False for one that isn't known here.
+    #[allow(clippy::too_many_arguments)]
+    fn menu_picture(&self, ui: &Ui, channel: Id, kind: u8, o: &SelectOption, r: Rect, fade: f32, ground: Option<Color32>) -> bool {
+        let Some(id) = o.value.parse().ok().map(Id) else { return false };
+        if kind == 8 {
+            let Some(ch) = self.store.channels.get(&id) else { return false };
+            let glyph = if ch.kind == discord::model::channel_kind::GUILD_CATEGORY { icon::FOLDER } else { super::channel_icon(ch.kind) };
+            super::paint_icon(ui.painter(), r, glyph, self.theme.interactive_normal.gamma_multiply(fade));
+        } else if let Some(u) = self.menu_person(channel, kind, o) {
+            super::paint_avatar(ui, r, Some(super::avatar_uri(u, 64, false)), &o.label);
+            if let Some(ground) = ground {
+                super::paint_status_dot(ui, r.right_bottom() - vec2(3.0, 3.0), 4.0, self.store.dot_status(u.id), ground);
+            }
+        } else if let Some(role) = self.menu_role(channel, id).filter(|_| kind != 5) {
+            match role.icon_url().or_else(|| role.unicode_emoji.as_deref().map(crate::emoji::twemoji_url)) {
+                Some(url) => super::paint_contained(ui, r, egui::Image::new(url).show_loading_spinner(false).tint(Color32::WHITE.gamma_multiply(fade))),
+                None => super::server_settings::shield_user(ui, r, role_ink(role.color).gamma_multiply(fade)),
+            }
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// What a menu calls someone: their name in the server it is in, if any.
+    fn menu_name(&self, guild: Option<Id>, user: Id) -> Option<String> {
+        let nick = guild.and_then(|g| self.store.members.get(&(g, user))).and_then(|m| m.nick.clone());
+        nick.or_else(|| self.store.users.get(&user).map(|u| crate::streamer::name(u).into_owned()))
+    }
+}
+
+/// A select menu to draw (see [`RustCord::menu_box`]).
+pub(super) struct MenuBox<'a> {
+    pub id: egui::Id,
+    pub menu: &'a Component,
+    /// Where it is used: its people, roles and channels are offered.
+    pub channel: Id,
+    pub width: f32,
+    pub open: bool,
+    /// It can't be used now.
+    pub off: bool,
+    /// Its app is about to answer.
+    pub waiting: bool,
+    /// Clicking the one pick again takes it back.
+    pub clearable: bool,
+}
+
+/// How many entries of a menu, or boxes of a group, can be picked.
+pub(crate) fn most_picks(c: &Component) -> usize {
+    const CHECKBOX_GROUP: u8 = 22;
+    let all = if c.kind == CHECKBOX_GROUP { usize::MAX } else { 1 };
+    c.max_values.map_or(all, |n| n.max(1) as usize)
+}
+
+/// Whether a menu or a group may be left with `n` picks: none where that is
+/// fine (`in_form`: wherever it isn't required), else as many as its app asks for.
+pub(crate) fn picks_allowed(c: &Component, n: usize, in_form: bool) -> bool {
+    match n {
+        0 if in_form => !c.required.unwrap_or(false),
+        0 => c.min_values == Some(0),
+        _ => n >= c.min_values.unwrap_or(1) as usize && n <= most_picks(c),
+    }
+}
+
+/// Whether a menu that shut has something to tell its app: other picks than
+/// `before`, and as many as it takes.
+fn worth_telling(c: &Component, before: &[SelectOption], picked: &[SelectOption]) -> bool {
+    let same = before.len() == picked.len() && picked.iter().all(|p| before.iter().any(|b| b.value == p.value));
+    !same && picks_allowed(c, picked.len(), false)
+}
+
+/// `o` was clicked in an open menu: the pick, or with `several` one more or
+/// one less.
+fn pick(picked: &mut Vec<SelectOption>, o: &SelectOption, several: bool, clearable: bool) {
+    match picked.iter().position(|p| p.value == o.value) {
+        Some(at) if several || clearable => drop(picked.remove(at)),
+        Some(_) => {}
+        None if several => picked.push(o.clone()),
+        None => *picked = vec![o.clone()],
+    }
+}
+
+/// A person, role or channel as an entry of a menu.
+fn choice(label: String, id: Id) -> SelectOption {
+    SelectOption { label, value: id.to_string(), ..Default::default() }
+}
+
+/// Whether a channel menu offers channels of this kind.
+fn offers_kind(c: &Component, kind: u8) -> bool {
+    if c.channel_types.is_empty() {
+        kind != discord::model::channel_kind::GUILD_CATEGORY
+    } else {
+        c.channel_types.contains(&kind)
+    }
+}
+
+/// A channel's name as menus write it.
+fn channel_label(ch: &discord::model::Channel) -> String {
+    ch.name.clone().unwrap_or_default()
+}
+
+/// A role's colour for its shield (Discord's grey for one without).
+fn role_ink(color: u32) -> Color32 {
+    let [_, r, g, b] = if color == 0 { 0x99AAB5 } else { color }.to_be_bytes();
+    Color32::from_rgb(r, g, b)
 }
 
 /// An open user, role, mentionable or channel menu (one at a time).
@@ -1781,36 +2308,8 @@ struct ListedMenu {
 /// Whether a bot's control is off: its own `disabled`, or one that goes
 /// through the app (anything but a link button) while another interaction
 /// is on its way or in a server you only preview, as Discord's are.
-fn control_off(c: &Component, waiting: bool, previewing: bool) -> bool {
-    let link = c.kind == 2 && c.style == Some(5);
-    c.disabled || ((waiting || previewing) && !link)
-}
-
-/// Toggle `value` in a multi-select's pending picks. Returns false when an add is refused at `max`.
-pub(super) fn toggle_pick(picks: &mut Vec<String>, value: &str, max: usize) -> bool {
-    if let Some(i) = picks.iter().position(|p| p == value) {
-        picks.remove(i);
-        true
-    } else if picks.len() < max {
-        picks.push(value.to_string());
-        true
-    } else {
-        false
-    }
-}
-
-fn can_submit(n: usize, min: usize) -> bool {
-    n >= min
-}
-
-fn picks_in_option_order(options: &[discord::model::SelectOption], picks: &[String]) -> Vec<String> {
-    options.iter().filter(|o| picks.contains(&o.value)).map(|o| o.value.clone()).collect()
-}
-
-/// Closed-box text of a multi-select: the labels, or "N selected" past two.
-fn multi_label(options: &[discord::model::SelectOption], picks: &[String]) -> String {
-    let labels: Vec<&str> = options.iter().filter(|o| picks.contains(&o.value)).map(|o| o.label.as_str()).collect();
-    if labels.len() > 2 { format!("{} selected", labels.len()) } else { labels.join(", ") }
+pub(super) fn control_off(c: &Component, waiting: bool, previewing: bool) -> bool {
+    c.disabled || ((waiting || previewing) && !c.is_link())
 }
 
 /// A bot button as Discord draws it: 32 px tall, 12 px at the sides, 14 px
@@ -1945,9 +2444,93 @@ pub(super) fn media_volume_slider(ui: &mut Ui, painter: &egui::Painter, id: egui
     let pos = r.interact_pointer_pos()?;
     (r.dragged() || r.clicked() || r.drag_stopped()).then(|| (at(pos.y), r.clicked() || r.drag_stopped()))
 }
+/// A `MediaView` entry for a Components V2 picture.
+fn component_media_view(media: &UnfurledMedia) -> crate::features::MediaView {
+    let image = media_view(&unfurled_as_embed_media(media), media.content_type.as_deref());
+    let size = media.width.zip(media.height).map(|(w, h)| (w as f32, h as f32));
+    crate::features::MediaView { image, video: None, link: media.url.clone(), size, file: None }
+}
+
+/// A spoiler cover over a Components V2 thumbnail or gallery item.
+fn paint_component_spoiler(ui: &Ui, theme: &crate::style::Theme, rect: Rect, rounding: Rounding, media: &UnfurledMedia, hovered: bool) {
+    ui.painter().rect_filled(rect, rounding, spoiler_colors(theme).0);
+    if let Some(proxy) = media.proxy_url.as_deref().filter(|u| is_discord_proxy(u)) {
+        let img = egui::Image::new(blurred(proxy)).rounding(rounding);
+        if img.load_for_size(ui.ctx(), rect.size()).is_ok() {
+            img.paint_at(ui, rect);
+        }
+    }
+    spoiler_tag(ui, rect, hovered);
+}
+
+/// Discord's "ALT" tag on a picture with alt text (`MediaItem::description`).
+pub(super) fn paint_alt_badge(ui: &mut Ui, rect: Rect, description: Option<&str>, id: egui::Id) {
+    let Some(alt) = description.filter(|d| !d.is_empty() && super::IMAGE_ALT.load(std::sync::atomic::Ordering::Relaxed)) else { return };
+    if rect.width() < 46.0 || rect.height() < 32.0 {
+        return;
+    }
+    let chip = Rect::from_min_size(pos2(rect.left() + 6.0, rect.bottom() - 26.0), vec2(34.0, 20.0));
+    ui.painter().rect_filled(chip, 4.0, Color32::from_black_alpha(175));
+    ui.painter().text(chip.center(), Align2::CENTER_CENTER, "ALT", bold_font(12.0), Color32::WHITE);
+    ui.interact(chip, id, Sense::hover()).on_hover_text(alt);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn menu(v: serde_json::Value) -> Component {
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn entry(value: &str) -> SelectOption {
+        SelectOption { label: value.to_uppercase(), value: value.into(), ..Default::default() }
+    }
+
+    fn values(picked: &[SelectOption]) -> Vec<&str> {
+        picked.iter().map(|o| o.value.as_str()).collect()
+    }
+
+    /// Each pick used to go out alone, and a role menu took the others away.
+    #[test]
+    fn several_picks_go_to_the_app_together() {
+        let c = menu(serde_json::json!({ "type": 3, "custom_id": "roles", "min_values": 0, "max_values": 3 }));
+        let before = vec![entry("red")];
+        let mut picked = before.clone();
+        assert!(!worth_telling(&c, &before, &picked), "opened and shut");
+        pick(&mut picked, &entry("blue"), true, true);
+        pick(&mut picked, &entry("green"), true, true);
+        assert_eq!(values(&picked), ["red", "blue", "green"]);
+        assert!(worth_telling(&c, &before, &picked));
+        pick(&mut picked, &entry("red"), true, true);
+        assert_eq!(values(&picked), ["blue", "green"]);
+        // Back to what the app knows, in another order.
+        let knows = vec![entry("green"), entry("blue")];
+        assert!(!worth_telling(&c, &knows, &picked));
+        // None at all, where that is fine.
+        assert!(worth_telling(&c, &before, &[]));
+        let needs_two = menu(serde_json::json!({ "type": 3, "custom_id": "roles", "min_values": 2, "max_values": 3 }));
+        assert!(!worth_telling(&needs_two, &before, &[]) && !worth_telling(&needs_two, &before, &[entry("blue")]));
+        assert!(worth_telling(&needs_two, &before, &picked));
+    }
+
+    #[test]
+    fn a_menu_for_one_pick_keeps_one() {
+        let c = menu(serde_json::json!({ "type": 3, "custom_id": "colour" }));
+        assert_eq!(most_picks(&c), 1);
+        let mut picked = Vec::new();
+        pick(&mut picked, &entry("red"), false, false);
+        pick(&mut picked, &entry("blue"), false, false);
+        assert_eq!(values(&picked), ["blue"]);
+        // Clicked again it stays, and there is nothing to tell the app.
+        let before = picked.clone();
+        pick(&mut picked, &entry("blue"), false, picks_allowed(&c, 0, false));
+        assert!(values(&picked) == ["blue"] && !worth_telling(&c, &before, &picked));
+        // Unless it may be left empty.
+        let optional = menu(serde_json::json!({ "type": 3, "custom_id": "colour", "min_values": 0 }));
+        pick(&mut picked, &entry("blue"), false, picks_allowed(&optional, 0, false));
+        assert!(picked.is_empty() && worth_telling(&optional, &before, &picked));
+    }
 
     #[test]
     fn the_colour_bar_covers_the_outline_beside_it() {
@@ -2035,23 +2618,6 @@ mod tests {
     }
 
     #[test]
-    fn select_picks_toggle_and_submit() {
-        let mut p = vec![];
-        assert!(super::toggle_pick(&mut p, "a", 2));
-        assert!(super::toggle_pick(&mut p, "b", 2));
-        assert!(!super::toggle_pick(&mut p, "c", 2));
-        assert!(super::toggle_pick(&mut p, "a", 2));
-        assert_eq!(p, vec!["b"]);
-        assert!(super::can_submit(1, 1) && !super::can_submit(0, 1) && super::can_submit(0, 0));
-        let o = |v: &str| discord::model::SelectOption { label: v.to_uppercase(), value: v.into(), description: None, emoji: None, default: false };
-        let opts = [o("a"), o("b"), o("c")];
-        let picks = vec!["c".to_string(), "a".to_string()];
-        assert_eq!(super::picks_in_option_order(&opts, &picks), vec!["a", "c"]);
-        assert_eq!(super::multi_label(&opts, &picks), "A, C");
-        assert_eq!(super::multi_label(&opts, &["a".into(), "b".into(), "c".into()]), "3 selected");
-    }
-
-    #[test]
     fn card_min_width_fills_when_wide() {
         assert_eq!(super::card_min_width(true, 100.0, 500.0, false), 500.0);
         assert_eq!(super::card_min_width(false, 100.0, 500.0, false), 100.0);
@@ -2063,5 +2629,100 @@ mod tests {
     fn card_cap_lifts_only_when_wide() {
         assert_eq!(super::card_cap(false, 600.0), 600.0);
         assert!(super::card_cap(true, 600.0).is_infinite());
+    }
+
+    #[test]
+    fn unsupported_proxied_images_ask_for_webp_and_avoid_double_ampersand() {
+        let avif_large = EmbedMedia {
+            url: "https://cdn.discordapp.com/attachments/1/2/photo.avif?ex=1&is=2&hm=3&".into(),
+            proxy_url: Some("https://media.discordapp.net/attachments/1/2/photo.avif?ex=1&is=2&hm=3&".into()),
+            width: Some(1200),
+            height: Some(800),
+            ..Default::default()
+        };
+        let sized = media_sized_at(1.0, &avif_large, 400.0, 300.0);
+        assert!(sized.contains("format=webp"), "AVIF must request WebP from Discord's proxy: {sized}");
+        assert!(!sized.contains("&&"), "trailing & must not become &&: {sized}");
+
+        // Even when small enough to skip resizing, an AVIF still needs format=webp.
+        let avif_small = EmbedMedia { width: Some(120), height: Some(120), ..avif_large.clone() };
+        let small = media_sized_at(1.0, &avif_small, 400.0, 300.0);
+        assert!(small.contains("format=webp"), "small AVIF must still request WebP: {small}");
+        assert!(!small.contains("&&"), "{small}");
+
+        // External proxy URLs carrying encoded format=avif also ask Discord's proxy for WebP.
+        let ext_avif = EmbedMedia {
+            url: "https://pbs.twimg.com/media/abc?format=avif".into(),
+            proxy_url: Some("https://images-ext-1.discordapp.net/external/h/%3Fformat%3Davif/https/pbs.twimg.com/media/abc".into()),
+            width: Some(800),
+            height: Some(600),
+            ..Default::default()
+        };
+        assert!(media_sized_at(1.0, &ext_avif, 400.0, 300.0).contains("format=webp"));
+
+        // Ordinary PNGs/JPEGs stay as-is (resized cleanly without &&).
+        let png = EmbedMedia {
+            url: "https://cdn.discordapp.com/attachments/1/2/pic.png?ex=1&".into(),
+            proxy_url: Some("https://media.discordapp.net/attachments/1/2/pic.png?ex=1&".into()),
+            width: Some(1200),
+            height: Some(800),
+            ..Default::default()
+        };
+        let png_sized = media_sized_at(1.0, &png, 400.0, 300.0);
+        assert_eq!(png_sized, "https://media.discordapp.net/attachments/1/2/pic.png?ex=1&width=400&height=300");
+    }
+
+    #[test]
+    fn video_poster_url_uses_discord_proxy_webp_and_ignores_unproxied_videos() {
+        let attached = UnfurledMedia {
+            url: "https://cdn.discordapp.com/attachments/1/2/reel.mp4?ex=1&is=2&hm=3&".into(),
+            proxy_url: Some("https://media.discordapp.net/attachments/1/2/reel.mp4?ex=1&is=2&hm=3&".into()),
+            width: Some(720),
+            height: Some(1280),
+            content_type: Some("video/mp4".into()),
+            ..Default::default()
+        };
+        let poster = video_poster_url(&attached, 1.0, 197.0, 350.0).unwrap();
+        assert_eq!(poster, "https://media.discordapp.net/attachments/1/2/reel.mp4?ex=1&is=2&hm=3&format=webp&width=197&height=350");
+
+        // External video proxied by Discord (e.g. Instagram Reel via Embedded app).
+        let external = UnfurledMedia {
+            url: "https://scontent.cdninstagram.com/reel".into(),
+            proxy_url: Some("https://images-ext-1.discordapp.net/external/h/https/scontent.cdninstagram.com/reel".into()),
+            width: Some(120),
+            height: Some(200),
+            content_type: Some("video/mp4".into()),
+            ..Default::default()
+        };
+        // Caps requested poster dimensions to the video's natural size.
+        let ext_poster = video_poster_url(&external, 2.0, 197.0, 350.0).unwrap();
+        assert_eq!(ext_poster, "https://images-ext-1.discordapp.net/external/h/https/scontent.cdninstagram.com/reel?format=webp&width=120&height=200");
+
+        // Never invent a poster URL for an unproxied third-party video URL.
+        let unproxied = UnfurledMedia {
+            url: "https://example.com/reel.mp4".into(),
+            proxy_url: Some("https://example.com/reel.mp4".into()),
+            content_type: Some("video/mp4".into()),
+            ..Default::default()
+        };
+        assert_eq!(video_poster_url(&unproxied, 1.0, 300.0, 300.0), None);
+    }
+
+    #[test]
+    fn gallery_video_size_fits_vertical_reels_and_respects_narrow_columns() {
+        let reel = gallery_video_size(Some(720), Some(1280), 520.0);
+        assert!((reel.x - 196.875).abs() < 0.01 && (reel.y - 350.0).abs() < 0.01, "{reel:?}");
+
+        // Narrow columns clamp width instead of overflowing, while height stays usable.
+        let narrow = gallery_video_size(Some(100), Some(40), 120.0);
+        assert_eq!(narrow, vec2(120.0, 144.0));
+    }
+
+    #[test]
+    fn component_spoiler_keys_stay_disjoint_from_embed_and_sensitive_keys() {
+        let a = COMPONENT_SPOILER_KEY + component_media_slot("https://example.com/a.mp4");
+        let b = COMPONENT_SPOILER_KEY + component_media_slot("https://example.com/b.mp4");
+        assert!((COMPONENT_SPOILER_KEY..super::super::sensitive::KEY).contains(&a));
+        assert_ne!(a, b);
     }
 }

@@ -23,6 +23,7 @@ fn main() {
 mod setup {
     use rustcord_setup::*;
     use std::io::{Read, Write};
+    use std::os::windows::io::AsRawHandle;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
@@ -83,8 +84,8 @@ mod setup {
     /// The file is written next to `path` first and swapped in when complete,
     /// so a failure leaves the installed one as it was. A file that is in use
     /// (RustCord is running) can't be replaced but can be renamed: it is moved
-    /// aside as `.old` (`.old2` if that one is in use too) and cleaned up by a
-    /// later install; one that can't be moved in puts the old one back.
+    /// aside (see `ASIDES`) and cleaned up by a later install; one that can't
+    /// be moved in puts the old one back.
     fn unpack(archive: &Path, entry: &archive::Entry, path: &Path, job: &Job, (from, to): (u32, u32), cancellable: bool) -> Result<(), Failure> {
         let failed = |e: std::io::Error| Failure::Error(trf("Couldn't write {path}: {e}", &[("path", &path.display().to_string()), ("e", &e.to_string())]));
         let damaged = |e: std::io::Error| Failure::Error(trf("This installer is damaged ({e}). Download it again.", &[("e", &e.to_string())]));
@@ -114,9 +115,7 @@ mod setup {
         // back if the new one can't be moved in (an antivirus holding it):
         // never no program at all.
         let swap = || -> std::io::Result<()> {
-            // `.old2` for when `.old` is still in use itself (by a RustCord
-            // updated earlier and not restarted since).
-            let asides = [path.with_extension("old"), path.with_extension("old2")];
+            let asides = ASIDES.map(|aside| path.with_extension(aside));
             for old in &asides {
                 let _ = std::fs::remove_file(old);
             }
@@ -468,7 +467,11 @@ mod setup {
                 // Saved before RustCord starts: it reads this as it opens.
                 let _ = set_auto_update(wizard.auto_update);
                 if button == LAUNCH {
-                    let _ = std::process::Command::new(wizard.dir.join(EXE)).current_dir(&wizard.dir).spawn();
+                    if let Ok(rustcord) = std::process::Command::new(wizard.dir.join(EXE)).current_dir(&wizard.dir).spawn() {
+                        // Until its window is there. (RustCord looks up what started it as it
+                        // starts, which it can't past a program that has ended.)
+                        unsafe { windows::Win32::System::Threading::WaitForInputIdle(windows::Win32::Foundation::HANDLE(rustcord.as_raw_handle()), 5000) };
+                    }
                 }
             }
             Stage::Failed => std::process::exit(1),

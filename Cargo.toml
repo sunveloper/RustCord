@@ -7,16 +7,23 @@ members = ["crates/discord", "crates/egui-d3d11", "crates/nowplaying", "crates/n
 default-members = ["crates/discord", "crates/egui-d3d11", "crates/nowplaying", "crates/rencord", "crates/voice", "apps/rustcord"]
 
 [workspace.package]
-version = "0.4.63"
+version = "0.4.68"
 edition = "2021"
 license = "PolyForm-Noncommercial-1.0.0"
 # The oldest Rust that builds RustCord (wreq, the API connection in crates/discord).
 rust-version = "1.98"
 
+# Debug builds keep file names and line numbers for panics and logs, but not what a
+# debugger needs to show variables: that is most of what gets written and linked.
+# `CARGO_PROFILE_DEV_DEBUG=full cargo build` has it back.
+[profile.dev]
+debug = "line-tables-only"
+
 # Dependencies (egui, image and audio decoding, crypto) are optimised even in
 # debug builds, otherwise drawing, decoding and voice crawl.
 [profile.dev.package."*"]
 opt-level = 2
+debug = false
 
 [profile.release]
 lto = "thin"
@@ -57,5 +64,21 @@ epaint = { path = "crates/vendor/epaint" }
 # silent, not what was left in the buffer (see process_input in
 # crates/vendor/cpal/src/host/wasapi/stream.rs; RustAudio/cpal#1376), and that
 # still opens the default speaker and microphone after a sound device was
-# unplugged (see DeviceNews there; RustAudio/cpal#1402).
+# unplugged (see DeviceNews there; RustAudio/cpal#1402); and with RustCord's
+# changes to its PulseAudio host (marked "RustCord" in
+# crates/vendor/cpal/src/host/pulseaudio).
 cpal = { path = "crates/vendor/cpal" }
+# arboard 3.7.0 that hands copied text over on X11 under every name it offers it
+# by, so programs on Wayland can paste it (see handle_selection_request in
+# crates/vendor/arboard/src/platform/linux/x11.rs).
+arboard = { path = "crates/vendor/arboard" }
+# wreq 0.16.5 that can put a random value in front of the signature algorithms,
+# as Chrome does since 152 (grease_sigalgs_enabled in crates/vendor/wreq/src/tls.rs),
+# and the BoringSSL behind it from its own repository: Chrome's handshake has
+# post-quantum signatures (ML-DSA) since 150, which the BoringSSL of the last
+# btls-sys on crates.io (0.5.6) doesn't know. Once a newer btls-sys and wreq
+# are there, all four lines can go.
+wreq = { path = "crates/vendor/wreq" }
+btls = { git = "https://github.com/0x676e67/btls", rev = "129887582a538b8f4dcf371d15c953335312ca37" }
+btls-sys = { git = "https://github.com/0x676e67/btls", rev = "129887582a538b8f4dcf371d15c953335312ca37" }
+tokio-btls = { git = "https://github.com/0x676e67/btls", rev = "129887582a538b8f4dcf371d15c953335312ca37" }

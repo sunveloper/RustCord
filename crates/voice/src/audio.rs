@@ -171,6 +171,12 @@ impl Gate {
         self.input_failed_revision
             .fetch_max(revision, Ordering::AcqRel);
     }
+    /// The microphone `id` is the call's from now on.
+    fn uses_microphone(&self, id: Option<&str>) {
+        if let Some(call) = &self.microphone {
+            call.uses(id);
+        }
+    }
     fn microphone_problem(&self) -> MicrophoneProblem {
         MicrophoneProblem::from_code(self.input_problem.load(Ordering::Acquire))
             .unwrap_or(MicrophoneProblem::Failed)
@@ -336,6 +342,8 @@ fn worker(
     let mut stalls = 0u32;
     let mut next_default_check = Instant::now();
     let mut next_input_retry = Instant::now() + Duration::from_secs(2);
+    let mut opener: Option<Opener> = None;
+    let mut reopened: Option<Opened> = None;
     // Logged once per distinct failure, not once per retry.
     let mut open_error: Option<&'static str> = None;
     let mut mute_turns = 0u64;
@@ -354,6 +362,9 @@ fn worker(
                 break;
             }
         }
+        if let Some(opened) = opener.as_mut().and_then(Opener::arrived) {
+            reopened = Some(opened);
+        }
         let revision = gate.revision.load(Ordering::Acquire);
         // Devices chosen in settings: a new speaker reopens everything, a new microphone
         // only the microphone (what you hear keeps playing).
@@ -370,7 +381,7 @@ fn worker(
                 }
                 if active.input_wanted != input {
                     active.input_wanted = input;
-                    active.input_stream = None;
+                    active.close_input();
                     active.input_id = None;
                     next_input_retry = Instant::now();
                 }
@@ -527,15 +538,37 @@ fn worker(
             && active.input_stream.is_some()
         {
             log::warn!("voice audio: microphone stream lost; reopening it every 2 s");
-            active.input_stream = None;
+            active.close_input();
             active.input_id = None;
             next_input_retry = Instant::now() + Duration::from_secs(2);
         }
-        if active.input_stream.is_none() && Instant::now() >= next_input_retry {
+        if active.input_stream.is_some() {
+            let (host, id) = (&active.host, active.input_id.as_deref());
+            if active.watch.check(|| id.and_then(|id| chosen_device(host, id, true))) {
+                log::warn!("voice audio: this microphone's sound gets lost in Windows' sound effects; using it without them");
+                active.close_input();
+                next_input_retry = Instant::now();
+            }
+        }
+        // (Meant for other streams or another choice than now: closed again.)
+        if let Some(opened) = reopened.take()
+            && opened.revision == revision
+            && opened.asked == active.input_wanted
+            && active.input_stream.is_none()
+        {
             next_input_retry = Instant::now() + Duration::from_secs(2);
-            if active.try_reopen_input(gate, revision) {
+            if active.take_input(opened, gate) {
                 processing.reset_echo();
             }
+        }
+        if active.input_stream.is_none()
+            && Instant::now() >= next_input_retry
+            && !opener.as_ref().is_some_and(|opener| opener.busy)
+        {
+            next_input_retry = Instant::now() + Duration::from_secs(2);
+            // Clear the previous failure before callbacks from the replacement can run.
+            gate.input_failed_revision.store(0, Ordering::Release);
+            opener.get_or_insert_with(|| Opener::start(gate)).ask(revision, active.input_wanted.clone());
         }
         if gate.flush.swap(false, Ordering::AcqRel) {
             active.send_gate = crate::activity::InputGate::default();
@@ -599,15 +632,18 @@ fn worker(
             // Push to Talk sends what the key is held for (its i16::MIN and i16::MAX stay
             // as they are). Otherwise, with Voice Isolation, only speech opens the gate:
             // above the input sensitivity, or above the gate's floor (-80) with
-            // automatic sensitivity.
+            // automatic sensitivity. An open microphone (Studio) has no gate: everything
+            // goes out, in the mic test too.
             let ptt = !loopback && matches!(threshold, i16::MIN | i16::MAX);
             let speech = if ptt { None } else { processing.isolation_speech() };
             let threshold = if ptt {
-                threshold
+                Some(threshold)
+            } else if crate::settings::open_mic() {
+                None
             } else if speech.is_some() && crate::settings::automatic_sensitivity() {
-                -80
+                Some(-80)
             } else {
-                threshold.saturating_add(raised.round() as i16)
+                Some(threshold.saturating_add(raised.round() as i16))
             };
             // A soundboard sound for the call (MicSoundboard) is added here: after the
             // processing and the microphone volume, so noise suppression can't take it out;
@@ -723,6 +759,8 @@ struct Streams {
     input_callbacks: u64,
     input_activity: Instant,
     input_stream: Option<cpal::Stream>,
+    /// Finds out whether the open microphone's own effects swallow its sound.
+    watch: crate::past_effects::Watch,
     _output_stream: cpal::Stream,
     input: rtrb::Consumer<Frame>,
     output: rtrb::Producer<Stereo>,
@@ -767,15 +805,14 @@ impl Streams {
                 None => (build_output(&default()?, gate, revision, skip)?, output_wanted),
             };
         // A missing or failing microphone keeps the call listen-only and is retried.
-        let (input_stream, input_read, input_id, input_error) =
-            match open_input_stream(&host, &mut input_wanted, gate, revision) {
-                Ok((stream, read, id)) => (Some(stream), read, id, None),
-                Err(error) => {
-                    log::warn!("voice audio: microphone unavailable ({error}); listen-only, retrying every 2 s");
-                    gate.no_microphone(revision, error.problem);
-                    (None, rtrb::RingBuffer::new(QUEUE).1, None, Some(error))
-                }
-            };
+        let (input, input_error) = match open_input_stream(&host, &mut input_wanted, gate, revision) {
+            Ok(input) => (input, None),
+            Err(error) => {
+                log::warn!("voice audio: microphone unavailable ({error}); listen-only, retrying every 2 s");
+                gate.no_microphone(revision, error.problem);
+                (Input::none(), Some(error))
+            }
+        };
         if !gate.ready.load(Ordering::Acquire)
             || gate.stopped.load(Ordering::Acquire)
             || gate.revision.load(Ordering::Acquire) != revision
@@ -786,35 +823,44 @@ impl Streams {
             .stream
             .play()
             .map_err(|_| "Could not start speaker playback")?;
+        if input.stream.is_some() {
+            gate.uses_microphone(input.id.as_deref());
+        }
         Ok(Self {
             host,
             send_gate: crate::activity::InputGate::default(),
             output_activity: SpeakerActivity::new(gate),
             input_callbacks: gate.input_callbacks.load(Ordering::Acquire),
             input_activity: Instant::now(),
-            input_stream,
+            input_stream: input.stream,
+            watch: crate::past_effects::Watch::new(input.heard),
             _output_stream: speakers.stream,
-            input: input_read,
+            input: input.frames,
             output: speakers.output,
             monitor: speakers.monitor,
             played: speakers.played,
             output_id: speakers.id,
-            input_id,
+            input_id: input.id,
             output_wanted,
             input_wanted,
             input_error,
         })
     }
-    /// True once a microphone is open again.
-    fn try_reopen_input(&mut self, gate: &Arc<Gate>, revision: u64) -> bool {
-        // Clear the previous failure before callbacks from the replacement can run.
-        gate.input_failed_revision.store(0, Ordering::Release);
-        gate.input_problem.store(0, Ordering::Release);
-        match open_input_stream(&self.host, &mut self.input_wanted, gate, revision) {
-            Ok((stream, input_read, id)) => {
-                self.input_stream = Some(stream);
-                self.input = input_read;
-                self.input_id = id;
+    fn close_input(&mut self) {
+        self.input_stream = None;
+        self.watch.stop();
+    }
+    /// What came of opening the microphone again. True if one is open now.
+    fn take_input(&mut self, opened: Opened, gate: &Gate) -> bool {
+        self.input_wanted = opened.wanted;
+        match opened.input {
+            Ok(input) => {
+                gate.uses_microphone(input.id.as_deref());
+                gate.input_problem.store(0, Ordering::Release);
+                self.input_stream = input.stream;
+                self.watch = crate::past_effects::Watch::new(input.heard);
+                self.input = input.frames;
+                self.input_id = input.id;
                 self.input_callbacks = gate.input_callbacks.load(Ordering::Acquire);
                 self.input_activity = Instant::now();
                 self.input_error = None;
@@ -822,7 +868,7 @@ impl Streams {
                 true
             }
             Err(error) => {
-                gate.no_microphone(revision, error.problem);
+                gate.no_microphone(opened.revision, error.problem);
                 if self.input_error.as_ref() != Some(&error) {
                     log::warn!("voice audio: microphone still unavailable: {error}");
                     self.input_error = Some(error);
@@ -920,7 +966,7 @@ fn build_output_as(
     revision: u64,
 ) -> Result<Speakers, &'static str> {
     let output_id = output.id().ok().map(|id| id.to_string());
-    let stream_config = output_config.config();
+    let stream_config = output_stream_config(output, &output_config);
     let (output_write, output_read) = rtrb::RingBuffer::new(QUEUE);
     // Three frames: at most 60 ms of your own voice waits to be played.
     let (monitor_write, monitor_read) = rtrb::RingBuffer::new(3);
@@ -985,6 +1031,68 @@ pub(crate) fn label(device: &cpal::Device) -> String {
         .ok()
         .map_or_else(|| "unnamed device".to_string(), |d| d.name().to_string())
 }
+/// An open microphone.
+struct Input {
+    stream: Option<cpal::Stream>,
+    frames: rtrb::Consumer<Frame>,
+    heard: crate::past_effects::Heard,
+    id: Option<String>,
+}
+impl Input {
+    fn none() -> Self {
+        Self { stream: None, frames: rtrb::RingBuffer::new(QUEUE).1, heard: Default::default(), id: None }
+    }
+}
+/// Opens the microphone again for the worker, on a thread of its own: a device that refuses,
+/// or a headset that has to change over first, can take half a second at every try, and all
+/// that time the worker has the call to play. (The thread stays as long as the worker: on
+/// Windows what it opened belongs to it.)
+struct Opener {
+    ask: mpsc::Sender<(u64, Option<String>)>,
+    opened: mpsc::Receiver<Opened>,
+    busy: bool,
+}
+/// What came of it.
+struct Opened {
+    /// The streams it was for, and the microphone chosen then.
+    revision: u64,
+    asked: Option<String>,
+    /// The choice as it is now (see [`open_input_stream`]).
+    wanted: Option<String>,
+    input: Result<Input, InputError>,
+}
+impl Opener {
+    fn start(gate: &Arc<Gate>) -> Self {
+        let gate = gate.clone();
+        Self::with(move |wanted, revision| open_input_stream(&cpal::default_host(), wanted, &gate, revision))
+    }
+    fn with(mut open: impl FnMut(&mut Option<String>, u64) -> Result<Input, InputError> + Send + 'static) -> Self {
+        let (ask, asked) = mpsc::channel::<(u64, Option<String>)>();
+        let (send, opened) = mpsc::channel();
+        let thread = std::thread::Builder::new().name("rustcord-microphone".into()).spawn(move || {
+            while let Ok((revision, asked)) = asked.recv() {
+                let mut wanted = asked.clone();
+                let input = open(&mut wanted, revision);
+                if send.send(Opened { revision, asked, wanted, input }).is_err() {
+                    break;
+                }
+            }
+        });
+        if let Err(error) = thread {
+            log::warn!("voice audio: no thread to open the microphone on: {error}");
+        }
+        Self { ask, opened, busy: false }
+    }
+    fn ask(&mut self, revision: u64, wanted: Option<String>) {
+        self.busy = self.ask.send((revision, wanted)).is_ok();
+    }
+    /// What came of the last one asked for, once.
+    fn arrived(&mut self) -> Option<Opened> {
+        let opened = self.opened.try_recv().ok()?;
+        self.busy = false;
+        Some(opened)
+    }
+}
 /// Open the chosen microphone, falling back to the system default when it is unplugged
 /// or fails; a failing choice is forgotten (`wanted` cleared) so it is not polled for.
 fn open_input_stream(
@@ -992,9 +1100,9 @@ fn open_input_stream(
     wanted: &mut Option<String>,
     gate: &Arc<Gate>,
     revision: u64,
-) -> Result<(cpal::Stream, rtrb::Consumer<Frame>, Option<String>), InputError> {
+) -> Result<Input, InputError> {
     if let Some(device) = wanted.as_deref().and_then(|id| chosen_device(host, id, true)) {
-        match open_input_on(&device, gate, revision) {
+        match open_input_on(device, gate, revision) {
             Ok(opened) => return Ok(opened),
             Err(error) => {
                 log::warn!("voice audio: the chosen microphone didn't open ({error}); trying the default");
@@ -1006,19 +1114,13 @@ fn open_input_stream(
         problem: MicrophoneProblem::Missing,
         detail: "no default microphone is available".into(),
     })?;
-    open_input_on(&input, gate, revision)
+    open_input_on(input, gate, revision)
 }
-fn open_input_on(
-    input: &cpal::Device,
-    gate: &Arc<Gate>,
-    revision: u64,
-) -> Result<(cpal::Stream, rtrb::Consumer<Frame>, Option<String>), InputError> {
-    let input_id = input.id().ok().map(|id| id.to_string());
-    if let Some(call) = &gate.microphone {
-        call.uses(input_id.as_deref());
-    }
-    let (stream, read) = first_that_opens(input, |config| open_input_as(input, config, gate, revision))?;
-    Ok((stream, read, input_id))
+fn open_input_on(input: cpal::Device, gate: &Arc<Gate>, revision: u64) -> Result<Input, InputError> {
+    let id = input.id().ok().map(|id| id.to_string());
+    let input = crate::past_effects::microphone(input);
+    let opened = first_that_opens(&input, |config| open_input_as(&input, config, gate, revision))?;
+    Ok(Input { id, ..opened })
 }
 /// Open a microphone in the first of its `input_configs` that works. When none does, the
 /// first one's error is what is wrong with it.
@@ -1044,26 +1146,28 @@ fn open_input_as(
     input_config: &cpal::SupportedStreamConfig,
     gate: &Arc<Gate>,
     revision: u64,
-) -> Result<(cpal::Stream, rtrb::Consumer<Frame>), InputError> {
-    let stream_config = input_stream_config(input_config);
+) -> Result<Input, InputError> {
+    let stream_config = input_stream_config(input, input_config);
     let (input_write, input_read) = rtrb::RingBuffer::new(QUEUE);
     let capture = Capture::with_channels(
         input_config.sample_rate(),
         usize::from(input_config.channels()),
         input_write,
     );
+    let heard = crate::past_effects::Heard::default();
+    let (gate, listener) = (gate.clone(), heard.clone());
     let stream = match input_config.sample_format() {
         cpal::SampleFormat::F32 => {
-            input_stream::<f32>(input, stream_config, capture, gate.clone(), revision)
+            input_stream::<f32>(input, stream_config, capture, listener, gate, revision)
         }
         cpal::SampleFormat::I16 => {
-            input_stream::<i16>(input, stream_config, capture, gate.clone(), revision)
+            input_stream::<i16>(input, stream_config, capture, listener, gate, revision)
         }
         cpal::SampleFormat::I32 => {
-            input_stream::<i32>(input, stream_config, capture, gate.clone(), revision)
+            input_stream::<i32>(input, stream_config, capture, listener, gate, revision)
         }
         cpal::SampleFormat::U16 => {
-            input_stream::<u16>(input, stream_config, capture, gate.clone(), revision)
+            input_stream::<u16>(input, stream_config, capture, listener, gate, revision)
         }
         _ => return Err("its sample format is not supported".into()),
     }?;
@@ -1074,7 +1178,7 @@ fn open_input_as(
         input_config.sample_rate(),
         input_config.channels()
     );
-    Ok((stream, input_read))
+    Ok(Input { stream: Some(stream), frames: input_read, heard, id: None })
 }
 /// Why there is no sound from a microphone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1140,6 +1244,7 @@ fn input_configs(device: &cpal::Device) -> impl Iterator<Item = Result<cpal::Sup
     std::iter::once(input_config(device)).chain(converted.into_iter().flatten())
 }
 /// The microphone's own format: 48 kHz with the fewest channels, or else what it runs at.
+/// In floating point where it has that, which is what Windows itself works in.
 pub(crate) fn input_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig, InputError> {
     if let Some(config) = device
         .supported_input_configs()
@@ -1149,7 +1254,7 @@ pub(crate) fn input_config(device: &cpal::Device) -> Result<cpal::SupportedStrea
         .filter(|c| c.channels() > 0 && c.channels() <= 8)
         .filter(|c| supported_format(c.sample_format()))
         .filter_map(|c| c.try_with_sample_rate(48_000))
-        .min_by_key(|c| c.channels())
+        .min_by_key(|c| (c.channels(), c.sample_format() != cpal::SampleFormat::F32))
     {
         return Ok(config);
     }
@@ -1164,13 +1269,40 @@ pub(crate) fn input_config(device: &cpal::Device) -> Result<cpal::SupportedStrea
 /// in the system's buffer, as Chrome asks for: CPAL's default is the smallest there is (about
 /// 20 ms), and virtual microphones (Voicemod's), whose sound comes in bursts, overflowed it, so
 /// the voice was choppy. It adds no delay, everything there is read every 10 ms. Elsewhere this
-/// size would be how much sound arrives at a time, so it stays CPAL's.
-pub(crate) fn input_stream_config(config: &cpal::SupportedStreamConfig) -> cpal::StreamConfig {
+/// size is how much sound arrives at a time: 10 ms from PulseAudio, whose own is up to two
+/// seconds, and CPAL's otherwise.
+pub(crate) fn input_stream_config(device: &cpal::Device, config: &cpal::SupportedStreamConfig) -> cpal::StreamConfig {
     let mut stream = config.config();
+    stream.buffer_size = input_buffer(config.sample_rate(), on_pulseaudio(device));
+    stream
+}
+fn input_buffer(rate: u32, pulseaudio: bool) -> cpal::BufferSize {
     if cfg!(target_os = "windows") {
-        stream.buffer_size = cpal::BufferSize::Fixed(config.sample_rate() / 10);
+        cpal::BufferSize::Fixed(rate / 10)
+    } else if pulseaudio {
+        cpal::BufferSize::Fixed(rate / 100)
+    } else {
+        cpal::BufferSize::Default
+    }
+}
+/// How the speakers are opened in one of their `output_configs`: with CPAL's own buffer, but
+/// on PulseAudio (whose own is two seconds) asked for 20 ms at a time, two of them waiting.
+fn output_stream_config(device: &cpal::Device, config: &cpal::SupportedStreamConfig) -> cpal::StreamConfig {
+    let mut stream = config.config();
+    if on_pulseaudio(device) {
+        stream.buffer_size = cpal::BufferSize::Fixed(config.sample_rate() / 50);
     }
     stream
+}
+/// Whether the device is PulseAudio's, or PipeWire's through its PulseAudio server.
+fn on_pulseaudio(device: &cpal::Device) -> bool {
+    #[cfg(target_os = "linux")]
+    return device.id().is_ok_and(|id| id.host() == cpal::HostId::PulseAudio);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = device;
+        false
+    }
 }
 /// The formats to open the speakers in, best first. See `select_output_configs`.
 fn output_configs(device: &cpal::Device) -> Result<Vec<cpal::SupportedStreamConfig>, &'static str> {
@@ -1252,6 +1384,7 @@ fn input_stream<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     mut capture: Capture,
+    heard: crate::past_effects::Heard,
     gate: Arc<Gate>,
     revision: u64,
 ) -> Result<cpal::Stream, cpal::Error>
@@ -1269,6 +1402,7 @@ where
                 if !data.is_empty() {
                     gate.input_callbacks.fetch_add(1, Ordering::Release);
                 }
+                heard.listen(data);
                 capture.process(data, channels, &gate);
             },
             move |error| {
@@ -1297,7 +1431,10 @@ fn output_stream<T>(
 ) -> Result<cpal::Stream, &'static str>
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
+    f32: cpal::FromSample<T>,
 {
+    #[cfg(target_os = "windows")]
+    let mut tap = crate::screen::whole_output_windows::Tap::new(config.sample_rate, device.id().ok());
     let channels = usize::from(config.channels);
     let failure = gate.clone();
     device
@@ -1309,6 +1446,8 @@ where
                 gate.played_revision.store(revision, Ordering::Release);
                 output.asked(data.len() / channels, Instant::now());
                 output.render(data, channels, &gate);
+                #[cfg(target_os = "windows")]
+                tap.played(data, channels);
             },
             move |error| {
                 if is_fatal_error(&error) {
@@ -1811,6 +1950,30 @@ mod tests {
         assert!(!chosen_device_changed(None, Some("mic"), || None, |_| true));
     }
 
+    /// A microphone that takes its time to refuse must not hold up the call (every few
+    /// seconds everybody was silent for half a second).
+    #[test]
+    fn opening_the_microphone_again_keeps_nobody_waiting() {
+        let mut opener = Opener::with(|wanted, _| {
+            std::thread::sleep(Duration::from_millis(150));
+            *wanted = None;
+            Err("it doesn't open".into())
+        });
+        let asked = Instant::now();
+        opener.ask(7, Some("headset".into()));
+        assert!(opener.busy && opener.arrived().is_none());
+        assert!(asked.elapsed() < Duration::from_millis(100));
+        let opened = loop {
+            if let Some(opened) = opener.arrived() {
+                break opened;
+            }
+            assert!(asked.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(!opener.busy && opened.input.is_err());
+        assert_eq!((opened.revision, opened.asked.as_deref(), opened.wanted), (7, Some("headset"), None));
+    }
+
     #[test]
     fn mute_and_deafen_gate_each_direction_without_devices() {
         let audio = audio_without_devices();
@@ -1944,11 +2107,91 @@ mod tests {
 
     #[test]
     fn a_microphone_has_room_for_bursts_on_windows() {
-        use cpal::{BufferSize, SampleFormat, SupportedBufferSize, SupportedStreamConfig};
-        let config = SupportedStreamConfig::new(2, 44_100, SupportedBufferSize::Unknown, SampleFormat::F32);
-        let size = input_stream_config(&config).buffer_size;
+        use cpal::BufferSize;
         let expected = if cfg!(target_os = "windows") { BufferSize::Fixed(4_410) } else { BufferSize::Default };
-        assert_eq!(size, expected);
+        assert_eq!(input_buffer(44_100, false), expected);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pulseaudio_gives_the_microphone_in_short_pieces() {
+        assert_eq!(input_buffer(48_000, true), cpal::BufferSize::Fixed(480));
+    }
+    /// Lists the devices as the pickers do and opens each microphone and speaker for a second
+    /// (silence is played, nothing recorded is kept), telling how the sound came and went:
+    /// `cargo test -p voice -- --ignored --nocapture every_device_opens`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs a sound server"]
+    fn every_device_opens() {
+        let all = crate::settings::audio_devices();
+        println!("defaults: {:?}, {:?}", all.default_input, all.default_output);
+        let host = cpal::default_host();
+        for (entry, input) in all.inputs.iter().map(|d| (d, true)).chain(all.outputs.iter().map(|d| (d, false))) {
+            let Some(device) = chosen_device(&host, &entry.id, input) else { println!("{}: gone", entry.name); continue };
+            let calls = Arc::new(std::sync::Mutex::new(Vec::<(Instant, usize)>::new()));
+            let seen = calls.clone();
+            let started = Instant::now();
+            let stream = if input {
+                let Some(Ok(config)) = input_configs(&device).next() else { println!("mic {}: no format", entry.name); continue };
+                let stream_config = input_stream_config(&device, &config);
+                let channels = usize::from(stream_config.channels);
+                device.build_input_stream(stream_config, move |data: &[f32], _| seen.lock().unwrap().push((Instant::now(), data.len() / channels)), |e| println!("  error: {e}"), None)
+            } else {
+                let Ok(mut configs) = output_configs(&device) else { println!("speaker {}: no format", entry.name); continue };
+                let config = configs.remove(0);
+                let stream_config = output_stream_config(&device, &config);
+                let channels = usize::from(stream_config.channels);
+                device.build_output_stream(stream_config, move |data: &mut [f32], _| { data.fill(0.0); seen.lock().unwrap().push((Instant::now(), data.len() / channels)) }, |e| println!("  error: {e}"), None)
+            };
+            let stream = match stream { Ok(stream) => stream, Err(e) => { println!("{}: {e}", entry.name); continue } };
+            if let Err(e) = stream.play() { println!("{}: {e}", entry.name); continue }
+            let opened = started.elapsed();
+            std::thread::sleep(Duration::from_secs(1));
+            drop(stream);
+            let calls = calls.lock().unwrap();
+            let gap = calls.windows(2).map(|w| w[1].0 - w[0].0).max().unwrap_or_default();
+            println!("{} {} [{}]\n  opened in {opened:.0?}; {} pieces, up to {:?} frames, {} frames, longest wait {gap:.0?}",
+                if input { "mic" } else { "speaker" }, entry.name, entry.id, calls.len(),
+                calls.iter().map(|c| c.1).max(), calls.iter().map(|c| c.1).sum::<usize>());
+        }
+        drop(host);
+        for _ in 0..50 {
+            let _ = cpal::default_host();
+        }
+        println!("threads after 50 more hosts: {}", std::fs::read_dir("/proc/self/task").unwrap().count());
+    }
+    /// Devices chosen before RustCord used PulseAudio are ALSA's: the call then takes the
+    /// system's default ones, and hears them. Opens both (silence is played, nothing is kept):
+    /// `cargo test -p voice -- --ignored a_device_chosen_through_alsa`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs a sound server, a microphone and speakers"]
+    fn a_device_chosen_through_alsa_falls_back_to_the_default() {
+        let alsa = cpal::host_from_id(cpal::HostId::Alsa).unwrap();
+        let old = |input: bool| {
+            let mut ids = alsa.devices().unwrap().filter(|d| if input { d.supports_input() } else { d.supports_output() });
+            ids.next().expect("an ALSA device").id().unwrap().to_string()
+        };
+        let (input, output) = (old(true), old(false));
+        assert!(input.starts_with("alsa:") && output.starts_with("alsa:"));
+        crate::settings::set_audio_settings(&crate::AudioSettings {
+            input_device: Some(input),
+            output_device: Some(output),
+            ..Default::default()
+        });
+        let gate = Arc::new(ready_gate());
+        let revision = gate.revision.load(Ordering::Acquire);
+        let streams = Streams::open(&gate, revision, 0).unwrap();
+        crate::settings::set_audio_settings(&crate::AudioSettings::default());
+        let host = cpal::default_host();
+        assert_eq!(host.id(), cpal::HostId::PulseAudio);
+        let id = |device: Option<cpal::Device>| device.map(|d| d.id().unwrap().to_string());
+        assert_eq!(streams.input_id, id(host.default_input_device()));
+        assert_eq!(streams.output_id, id(host.default_output_device()));
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(gate.input_callbacks.load(Ordering::Acquire) > 10);
+        assert!(gate.output_callbacks.load(Ordering::Acquire) > 10);
+        assert!(!streams.device_changed());
     }
     /// How much of 3 s of sound arrives when the reader is held up for 60 ms now and then, with
     /// CPAL's buffer and with RustCord's. Opens the default microphone; nothing is kept:
@@ -1959,7 +2202,7 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
         use std::time::{Duration, Instant};
         let device = cpal::default_host().default_input_device().expect("a microphone");
-        let config = input_config(&device).unwrap();
+        let config = input_configs(&device).next().unwrap().unwrap();
         let bytes_per_second = config.sample_rate() as usize * usize::from(config.channels()) * config.sample_format().sample_size();
         let arrived = |stream_config: cpal::StreamConfig| {
             let (bytes, gaps) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
@@ -1992,7 +2235,7 @@ mod tests {
             part
         };
         arrived(config.config());
-        assert!(arrived(input_stream_config(&config)) > 0.96);
+        assert!(arrived(input_stream_config(&device, &config)) > 0.96);
     }
     #[test]
     fn resampling_buffers_and_capture_gate_are_bounded_without_devices() {
